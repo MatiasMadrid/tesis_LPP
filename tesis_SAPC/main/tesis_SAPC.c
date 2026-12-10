@@ -13,9 +13,11 @@
 #include "esp_event.h"
 #include "esp_log.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "mqtt_client.h"
 #include "esp_random.h"
 #include "wifi_portal.h"
+#include "calibracion.h"
 
 static const char *TAG = "tesis";
 
@@ -34,10 +36,32 @@ static const char *TAG = "tesis";
 // (la red Wi-Fi y la IP/puerto del broker ya no van acá: se cargan desde
 //  el portal de configuración y quedan guardadas en NVS, ver wifi_portal.c)
 //====================================================================
-// Los tópicos los define la interfaz (receptor_mqtt.py); la ESP32 se
-// suscribe a ambos al conectarse y publica los datos en TOPIC_DATOS.
-#define TOPIC_DATOS    "cama01/vector_datos"
-#define TOPIC_OFFSET   "cama01/offset"
+// Los tópicos se arman con el nombre de la cama cargado en el portal de
+// configuración (ej. "cama01"), que tiene que ser igual al nombre de la
+// cama en el plano del software de la PC (receptor_mqtt.py):
+//     <cama>/vector_datos   ESP32 -> PC : respuesta calibrada de cada sensor, en
+//                           gramos (-1 = sin calibrar, -2 = saturado)
+//     <cama>/vector_medido  ESP32 -> PC : lo que mide cada sensor, sin offset y
+//                           sin calibrar, en décimas de cuenta ADC
+//                           (promedio del último segundo; 99999 = saturado)
+//     <cama>/offset         PC -> ESP32 : "true" = leer offset (tarar)
+//                           ESP32 -> PC : "false" = terminó la lectura
+//     <cama>/calibrar       PC -> ESP32 : órdenes de calibración
+//     <cama>/calibracion    ESP32 -> PC : respuestas (ver "CALIBRACIÓN")
+// La ESP32 se suscribe a vector_datos, offset y calibrar al conectarse.
+#define SUFIJO_DATOS   "/vector_datos"
+#define SUFIJO_MEDIDO  "/vector_medido"
+#define SUFIJO_OFFSET  "/offset"
+#define SUFIJO_CAL     "/calibrar"
+#define SUFIJO_CAL_RESP "/calibracion"
+#define LARGO_TOPICO   64
+
+static char nombre_cama[33];
+static char topic_datos[LARGO_TOPICO];
+static char topic_medido[LARGO_TOPICO];
+static char topic_offset[LARGO_TOPICO];
+static char topic_cal[LARGO_TOPICO];
+static char topic_cal_resp[LARGO_TOPICO];
 
  
 //====================================================================
@@ -51,6 +75,14 @@ static const char *TAG = "tesis";
 // -> 32 * 5 = 160 caracteres (la última coma no está, pero deja lugar al '\0').
 // Para 12x8 (96 sensores) serían 480: el tamaño se ajusta solo.
 #define PAYLOAD_MAX    (NUM_SENSORES * 5 + 1)
+// Lo mismo para vector_medido: hasta 6 caracteres ("-40950") + 1 coma
+#define PAYLOAD_MEDIDO_MAX  (NUM_SENSORES * 7 + 1)
+
+// Valores especiales de los vectores que se envían
+#define TX_PESO_MAX       9999      // tope en gramos (entra en 4 dígitos)
+#define TX_SIN_CALIBRAR   (-1)
+#define TX_SATURADO       (-2)
+#define TX_MEDIDO_SATURADO  99999
  
 static esp_mqtt_client_handle_t mqtt_client = NULL;
 static volatile bool mqtt_connected = false;
@@ -81,10 +113,17 @@ adc_oneshot_unit_handle_t adc1_handle;
 // reciente y Procesamiento se despierta cuando hay uno nuevo.
 static QueueHandle_t cola_barridos = NULL;
 
-// Último barrido ya procesado (offset restado, 0 a 4095). Se escribe y se
-// lee con el spinlock tomado, para que la tarea MQTT nunca envíe una
-// mezcla de dos barridos distintos.
-static uint16_t valores_procesados[NUM_SENSORES];
+// Último barrido ya procesado (offset restado y calibrado: gramos, o
+// TX_SIN_CALIBRAR / TX_SATURADO). Se escribe y se lee con el spinlock
+// tomado, para que la tarea MQTT nunca envíe una mezcla de dos barridos.
+static int16_t valores_procesados[NUM_SENSORES];
+
+// Acumulado de lo medido (sin offset, sin calibrar) desde el último envío de
+// vector_medido. También protegido por lock_valores.
+static int32_t medido_suma[NUM_SENSORES];
+static bool    medido_saturado[NUM_SENSORES];
+static int     medido_barridos = 0;
+#define MEDIDO_BARRIDOS_MAX  100        // ~3 s: si no se envía, se descarta
 static portMUX_TYPE lock_valores = portMUX_INITIALIZER_UNLOCKED;
 
 // Offset por sensor (cuentas ADC, un barrido sin peso). Lo escribe
@@ -93,9 +132,51 @@ static portMUX_TYPE lock_valores = portMUX_INITIALIZER_UNLOCKED;
 static uint16_t offset_sensores[NUM_SENSORES];
 static portMUX_TYPE lock_offset = portMUX_INITIALIZER_UNLOCKED;
 
-// La pone en true el handler MQTT al recibir "true" en TOPIC_OFFSET;
+// La pone en true el handler MQTT al recibir "true" en topic_offset;
 // la tarea de adquisición la atiende y la vuelve a false al terminar.
 static volatile bool solicitud_offset = false;
+
+// true cuando ya se taró al menos una vez desde que arrancó la placa. Sin
+// tara no se calibra: a, b y c quedarían con el offset sumado.
+static volatile bool offset_leido = false;
+
+//====================================================================
+// CALIBRACIÓN (la matemática está en calibracion.c)
+//====================================================================
+// Matriz de calibración: una fila por sensor con los tres valores de
+// calibración (a, b, c, más los parámetros que salen de ellos) y el valor
+// actual medido (x). Procesamiento transforma x en la respuesta calibrada.
+//
+// Órdenes que manda la interfaz en <cama>/calibrar:
+//     "leer"                        pedir la calibración guardada
+//     "sensor,<fila>,<col>,<a>,<b>,<c>"  calibrar un sensor
+// Respuestas en <cama>/calibracion:
+//     a "leer":   "tara,<0|1>"  (1 = la placa ya se taró)
+//                 "sensor,<fila>,<col>,<a>,<b>,<c>,<modo>" por cada calibrado
+//                 "fin"
+//     a "sensor": "sensor,..." (igual que arriba: aceptado y guardado), o
+//                 "error,<fila>,<col>,<motivo>"
+//                  motivo: sensor | sin_tara | no_creciente | memoria
+// a, b y c van en décimas de cuenta ADC, sin offset. <modo>: log | respaldo
+typedef struct {
+    cal_sensor_t cal;       // a, b, c y parámetros
+    double x;               // valor actual medido, sin offset (cuentas ADC)
+} fila_cal_t;
+
+// Se carga de NVS en app_main antes de crear las tareas; después solo la
+// toca Task_Procesamiento (no necesita lock).
+static fila_cal_t matriz_cal[NUM_SENSORES];
+
+typedef struct {
+    bool leer;              // true = "leer"; false = "sensor,..."
+    int fila, col;
+    int a, b, c;            // décimas de cuenta
+} cal_orden_t;
+
+// Órdenes pendientes: las encola el handler MQTT, las atiende Procesamiento
+static QueueHandle_t cola_cal = NULL;
+
+#define CAL_NVS_ESPACIO  "calib"
 
 //====================================================================
 // FUNCIONES MQTT
@@ -105,8 +186,31 @@ static bool mqtt_igual(const char *buf, int len, const char *texto) {
     return len == (int)strlen(texto) && strncmp(buf, texto, len) == 0;
 }
 
+// Interpreta una orden de calibración y la deja para Task_Procesamiento
+static void cal_encolar_orden(const char *data, int len) {
+    char texto[48];
+    if (len <= 0 || len >= (int)sizeof(texto)) {
+        ESP_LOGW(TAG, "Orden de calibración inválida (%d bytes)", len);
+        return;
+    }
+    memcpy(texto, data, len);
+    texto[len] = '\0';
+
+    cal_orden_t orden = {0};
+    if (strcmp(texto, "leer") == 0) {
+        orden.leer = true;
+    } else if (sscanf(texto, "sensor,%d,%d,%d,%d,%d", &orden.fila, &orden.col,
+                      &orden.a, &orden.b, &orden.c) != 5) {
+        ESP_LOGW(TAG, "Orden de calibración desconocida: '%s'", texto);
+        return;
+    }
+    if (xQueueSend(cola_cal, &orden, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Cola de calibración llena: se descarta '%s'", texto);
+    }
+}
+
 static void mqtt_procesar_mensaje(esp_mqtt_event_handle_t event) {
-    if (mqtt_igual(event->topic, event->topic_len, TOPIC_OFFSET)) {
+    if (mqtt_igual(event->topic, event->topic_len, topic_offset)) {
         if (mqtt_igual(event->data, event->data_len, "true")) {
             if (!solicitud_offset) {
                 ESP_LOGI(TAG, "Orden recibida: iniciar lectura del offset");
@@ -114,8 +218,10 @@ static void mqtt_procesar_mensaje(esp_mqtt_event_handle_t event) {
             }
         }
         // "false" lo publica la propia ESP32 al terminar (eco): se ignora
+    } else if (mqtt_igual(event->topic, event->topic_len, topic_cal)) {
+        cal_encolar_orden(event->data, event->data_len);
     }
-    // TOPIC_DATOS: la ESP32 está suscripta pero recibe sus propios datos (eco): se ignoran
+    // topic_datos: la ESP32 está suscripta pero recibe sus propios datos (eco): se ignoran
 }
 
 static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data) {
@@ -124,9 +230,10 @@ static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_
         case MQTT_EVENT_CONNECTED:
             ESP_LOGI(TAG, "Conectado al Broker MQTT");
             // Suscribirse en cada (re)conexión
-            esp_mqtt_client_subscribe(mqtt_client, TOPIC_DATOS, 0);
-            esp_mqtt_client_subscribe(mqtt_client, TOPIC_OFFSET, 1);
-            ESP_LOGI(TAG, "Suscripta a '%s' y '%s'", TOPIC_DATOS, TOPIC_OFFSET);
+            esp_mqtt_client_subscribe(mqtt_client, topic_datos, 0);
+            esp_mqtt_client_subscribe(mqtt_client, topic_offset, 1);
+            esp_mqtt_client_subscribe(mqtt_client, topic_cal, 1);
+            ESP_LOGI(TAG, "Suscripta a '%s', '%s' y '%s'", topic_datos, topic_offset, topic_cal);
             mqtt_connected = true;
             break;
         case MQTT_EVENT_DATA:
@@ -149,6 +256,18 @@ static void mqtt_app_start(void) {
         return;
     }
     ESP_LOGI(TAG, "Broker MQTT: %s", broker_uri);
+
+    if (!wifi_portal_nombre_cama(nombre_cama, sizeof(nombre_cama))) {
+        // No debería pasar: wifi_portal_conectar() no vuelve sin cama cargada
+        ESP_LOGE(TAG, "No hay nombre de cama configurado");
+        return;
+    }
+    snprintf(topic_datos, sizeof(topic_datos), "%s" SUFIJO_DATOS, nombre_cama);
+    snprintf(topic_offset, sizeof(topic_offset), "%s" SUFIJO_OFFSET, nombre_cama);
+    snprintf(topic_medido, sizeof(topic_medido), "%s" SUFIJO_MEDIDO, nombre_cama);
+    snprintf(topic_cal, sizeof(topic_cal), "%s" SUFIJO_CAL, nombre_cama);
+    snprintf(topic_cal_resp, sizeof(topic_cal_resp), "%s" SUFIJO_CAL_RESP, nombre_cama);
+    ESP_LOGI(TAG, "Cama: \"%s\"  Tópicos: '%s' y '%s'", nombre_cama, topic_datos, topic_offset);
 
     esp_mqtt_client_config_t mqtt_cfg = {
         .broker.address.uri = broker_uri,   // el cliente copia el texto
@@ -282,7 +401,7 @@ static void barrer_matriz(uint16_t barrido[NUM_SENSORES]) {
 // Lectura del offset: un solo barrido de la cama sin peso, guardado en
 // offset_sensores. En simulación se quita patron_sim durante el barrido,
 // así solo se mide offset_sim. Al terminar publica "false" en
-// TOPIC_OFFSET para avisarle a la interfaz.
+// topic_offset para avisarle a la interfaz.
 static void leer_offset(void) {
     uint16_t offset[NUM_SENSORES];
 
@@ -299,6 +418,8 @@ static void leer_offset(void) {
     memcpy(offset_sensores, offset, sizeof(offset_sensores));
     portEXIT_CRITICAL(&lock_offset);
 
+    offset_leido = true;
+
     ESP_LOGI(TAG, "Offset leído:");
     for (int f = 0; f < NUM_FILAS; f++) {
         ESP_LOGI(TAG, "  F%d: %4u %4u %4u %4u %4u %4u %4u %4u", f,
@@ -310,7 +431,7 @@ static void leer_offset(void) {
 
     solicitud_offset = false;
     if (mqtt_connected) {
-        esp_mqtt_client_publish(mqtt_client, TOPIC_OFFSET, "false", 0, 1, 0);
+        esp_mqtt_client_publish(mqtt_client, topic_offset, "false", 0, 1, 0);
     }
 }
 
@@ -335,11 +456,110 @@ void Task_Adquisicion(void *pvParameters) {
     }
 }
 
+// Cada sensor se guarda en NVS con su propia clave, por fila y columna
+// ("f00c07"): siguen valiendo si se agranda la matriz.
+static void cal_clave(int s, char clave[16]) {
+    snprintf(clave, 16, "f%02dc%02d", s / NUM_COLS, s % NUM_COLS);
+}
+
+static void cal_cargar(void) {
+    int calibrados = 0;
+    nvs_handle_t h;
+    memset(matriz_cal, 0, sizeof(matriz_cal));      // modo = CAL_INVALIDO
+    if (nvs_open(CAL_NVS_ESPACIO, NVS_READONLY, &h) == ESP_OK) {
+        for (int s = 0; s < NUM_SENSORES; s++) {
+            char clave[16];
+            cal_sensor_t guardado;
+            size_t largo = sizeof(guardado);
+            cal_clave(s, clave);
+            if (nvs_get_blob(h, clave, &guardado, &largo) == ESP_OK &&
+                largo == sizeof(guardado)) {
+                matriz_cal[s].cal = guardado;
+                calibrados++;
+            }
+        }
+        nvs_close(h);
+    }
+    ESP_LOGI(TAG, "Calibración: %d de %d sensores calibrados", calibrados, NUM_SENSORES);
+}
+
+static esp_err_t cal_guardar(int s, const cal_sensor_t *cal) {
+    char clave[16];
+    nvs_handle_t h;
+    cal_clave(s, clave);
+    esp_err_t err = nvs_open(CAL_NVS_ESPACIO, NVS_READWRITE, &h);
+    if (err != ESP_OK) {
+        return err;
+    }
+    err = nvs_set_blob(h, clave, cal, sizeof(*cal));
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err;
+}
+
+static void cal_responder(const char *texto) {
+    ESP_LOGI(TAG, "Calibración: %s", texto);
+    if (mqtt_connected) {
+        esp_mqtt_client_publish(mqtt_client, topic_cal_resp, texto, 0, 1, 0);
+    }
+}
+
+static void cal_responder_sensor(int s) {
+    const cal_sensor_t *cal = &matriz_cal[s].cal;
+    char texto[64];
+    snprintf(texto, sizeof(texto), "sensor,%d,%d,%d,%d,%d,%s", s / NUM_COLS, s % NUM_COLS,
+             (int)(cal->a * 10.0 + 0.5), (int)(cal->b * 10.0 + 0.5), (int)(cal->c * 10.0 + 0.5),
+             cal->modo == CAL_RESPALDO ? "respaldo" : "log");
+    cal_responder(texto);
+}
+
+static void cal_atender_orden(const cal_orden_t *o) {
+    if (o->leer) {
+        cal_responder(offset_leido ? "tara,1" : "tara,0");
+        for (int s = 0; s < NUM_SENSORES; s++) {
+            if (matriz_cal[s].cal.modo != CAL_INVALIDO) {
+                cal_responder_sensor(s);
+            }
+        }
+        cal_responder("fin");
+        return;
+    }
+
+    int s = o->fila * NUM_COLS + o->col;
+    cal_sensor_t nueva = { .a = o->a / 10.0, .b = o->b / 10.0, .c = o->c / 10.0 };
+    const char *motivo = NULL;
+    if (o->fila < 0 || o->fila >= NUM_FILAS || o->col < 0 || o->col >= NUM_COLS) {
+        motivo = "sensor";
+    } else if (!offset_leido) {
+        motivo = "sin_tara";
+    } else if (!calibrar(&nueva)) {
+        motivo = "no_creciente";
+    } else {
+        esp_err_t err = cal_guardar(s, &nueva);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "No se pudo guardar la calibración: %s", esp_err_to_name(err));
+            motivo = "memoria";
+        }
+    }
+
+    if (motivo != NULL) {       // el sensor conserva la calibración que tenía
+        char texto[64];
+        snprintf(texto, sizeof(texto), "error,%d,%d,%s", o->fila, o->col, motivo);
+        cal_responder(texto);
+        return;
+    }
+    matriz_cal[s].cal = nueva;
+    cal_responder_sensor(s);
+}
+
 void Task_Procesamiento(void *pvParameters) {
     ESP_LOGI(TAG, "Tarea de Procesamiento iniciada.");
     uint16_t barrido[NUM_SENSORES];
     uint16_t offset[NUM_SENSORES];
-    uint16_t procesado[NUM_SENSORES];
+    int16_t procesado[NUM_SENSORES];
+    cal_orden_t orden;
 
     while (1) {
         // Espera el próximo barrido de Adquisición
@@ -351,43 +571,95 @@ void Task_Procesamiento(void *pvParameters) {
         memcpy(offset, offset_sensores, sizeof(offset));
         portEXIT_CRITICAL(&lock_offset);
 
-        // Restar el offset de cada sensor. Si la lectura queda por debajo
-        // del offset (ruido), se recorta a 0: no hay presión negativa.
+        while (xQueueReceive(cola_cal, &orden, 0) == pdTRUE) {
+            cal_atender_orden(&orden);
+        }
+
         for (int i = 0; i < NUM_SENSORES; i++) {
-            int valor = (int)barrido[i] - (int)offset[i];
-            procesado[i] = (valor > 0) ? (uint16_t)valor : 0;
+            // 1) Restar el offset. La saturación se mira en la lectura cruda:
+            //    después de la resta ya no se llega al máximo del ADC.
+            bool saturado = barrido[i] >= CAL_ADC_MAX;
+            matriz_cal[i].x = saturado ? CAL_ADC_MAX
+                                       : (double)barrido[i] - (double)offset[i];
+
+            // 2) Transformar con los tres valores del sensor -> gramos
+            peso_estado_t estado;
+            double m = peso(&matriz_cal[i].cal, matriz_cal[i].x, &estado);
+            if (estado == PESO_SIN_CALIBRAR) {
+                procesado[i] = TX_SIN_CALIBRAR;
+            } else if (estado == PESO_SATURADO) {
+                procesado[i] = TX_SATURADO;
+            } else {
+                procesado[i] = (m > TX_PESO_MAX) ? TX_PESO_MAX : (int16_t)(m + 0.5);
+            }
         }
 
         // Dejar el resultado para Task_MQTT
         portENTER_CRITICAL(&lock_valores);
         memcpy(valores_procesados, procesado, sizeof(valores_procesados));
+        if (medido_barridos >= MEDIDO_BARRIDOS_MAX) {   // sin conexión nadie lo consume
+            memset(medido_suma, 0, sizeof(medido_suma));
+            memset(medido_saturado, 0, sizeof(medido_saturado));
+            medido_barridos = 0;
+        }
+        for (int i = 0; i < NUM_SENSORES; i++) {
+            medido_suma[i] += (int32_t)barrido[i] - (int32_t)offset[i];
+            medido_saturado[i] |= barrido[i] >= 4095;
+        }
+        medido_barridos++;
         portEXIT_CRITICAL(&lock_valores);
     }
 }
  
 void Task_MQTT(void *pvParameters) {
     char payload_buffer[PAYLOAD_MAX];
-    uint16_t copia[NUM_SENSORES];
+    char payload_medido[PAYLOAD_MEDIDO_MAX];
+    int16_t copia[NUM_SENSORES];
+    int32_t suma[NUM_SENSORES];
+    bool saturado[NUM_SENSORES];
+    int barridos;
  
     while (1) {
         if (mqtt_connected) {
-            // Copia del último barrido procesado (offset ya restado)
+            // Copia del último barrido procesado (calibrado), y de lo medido
+            // desde el envío anterior (se vuelve a acumular desde cero)
             portENTER_CRITICAL(&lock_valores);
             memcpy(copia, valores_procesados, sizeof(copia));
+            memcpy(suma, medido_suma, sizeof(suma));
+            memcpy(saturado, medido_saturado, sizeof(saturado));
+            barridos = medido_barridos;
+            memset(medido_suma, 0, sizeof(medido_suma));
+            memset(medido_saturado, 0, sizeof(medido_saturado));
+            medido_barridos = 0;
             portEXIT_CRITICAL(&lock_valores);
+            if (barridos == 0) {            // todavía no hay datos nuevos
+                vTaskDelay(pdMS_TO_TICKS(100));
+                continue;
+            }
  
             // Arma "v0,v1,...,v31" con un bucle: sirve para cualquier tamaño de matriz
             int n = 0;
             for (int i = 0; i < NUM_SENSORES && n < (int)sizeof(payload_buffer); i++) {
                 n += snprintf(payload_buffer + n, sizeof(payload_buffer) - n,
-                              (i == 0) ? "%u" : ",%u", (unsigned)copia[i]);
+                              (i == 0) ? "%d" : ",%d", (int)copia[i]);
             }
  
             if (n >= (int)sizeof(payload_buffer)) {
                 ESP_LOGE(TAG, "payload_buffer chico: el mensaje se truncaría, no se envía");
             } else {
-                esp_mqtt_client_publish(mqtt_client, TOPIC_DATOS, payload_buffer, n, 0, 0);
+                esp_mqtt_client_publish(mqtt_client, topic_datos, payload_buffer, n, 0, 0);
                 ESP_LOGI(TAG, "TX MQTT (%d bytes): [%s]", n, payload_buffer);
+            }
+
+            // Lo mismo con el promedio de lo medido, en décimas de cuenta
+            n = 0;
+            for (int i = 0; i < NUM_SENSORES && n < (int)sizeof(payload_medido); i++) {
+                int valor = saturado[i] ? TX_MEDIDO_SATURADO : (int)(suma[i] * 10 / barridos);
+                n += snprintf(payload_medido + n, sizeof(payload_medido) - n,
+                              (i == 0) ? "%d" : ",%d", valor);
+            }
+            if (n < (int)sizeof(payload_medido)) {
+                esp_mqtt_client_publish(mqtt_client, topic_medido, payload_medido, n, 0, 0);
             }
         }
         // Envío cada 1 segundo (1000 ms)
@@ -405,12 +677,27 @@ void app_main(void) {
     }
     ESP_ERROR_CHECK(ret);
  
+    int fallas = calibracion_probar();
+    if (fallas > 0) {
+        ESP_LOGE(TAG, "Pruebas de calibración: %d FALLAS", fallas);
+    } else {
+        ESP_LOGI(TAG, "Pruebas de calibración: OK");
+    }
+    cal_cargar();
+
     ESP_LOGI(TAG, "Tick rate: %d Hz", configTICK_RATE_HZ);
     configure_mux_gpios();
 
     // Bloquea hasta tener Wi-Fi y broker configurados: usa la configuración
     // guardada o abre el portal. Nada de lo que sigue arranca sin conexión.
     wifi_portal_conectar();
+
+    // Antes de conectar al broker: el handler MQTT ya puede recibir órdenes
+    cola_cal = xQueueCreate(4, sizeof(cal_orden_t));
+    if (cola_cal == NULL) {
+        ESP_LOGE(TAG, "No se pudo crear la cola de calibración");
+        return;
+    }
 
     mqtt_app_start();
  
@@ -421,6 +708,6 @@ void app_main(void) {
     }
 
     xTaskCreate(Task_Adquisicion, "Task_Adq", 4096, NULL, 5, NULL);
-    xTaskCreate(Task_Procesamiento, "Task_Proc", 4096, NULL, 5, NULL);
+    xTaskCreate(Task_Procesamiento, "Task_Proc", 6144, NULL, 5, NULL);
     xTaskCreate(Task_MQTT, "Task_MQTT", 4096, NULL, 4, NULL);
 }

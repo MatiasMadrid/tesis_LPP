@@ -31,7 +31,7 @@ h2{font-size:1.05em;margin:22px 0 0;padding-top:14px;border-top:1px solid #e3e3e
 <body>
 <div class="c">
   <h1>Configurar conexión</h1>
-  <p class="s">Elegí la red a la que se va a conectar la manta sensora y el equipo donde corre el broker MQTT.</p>
+  <p class="s">Elegí la red a la que se va a conectar la manta sensora, el equipo donde corre el broker MQTT y la cama a la que pertenece.</p>
 
   <label>Redes disponibles</label>
   <div id="lista"><div class="vacio">Buscando redes...</div></div>
@@ -57,7 +57,15 @@ h2{font-size:1.05em;margin:22px 0 0;padding-top:14px;border-top:1px solid #e3e3e
       </div>
     </div>
     <p class="ay">IP de la PC donde corre Mosquitto, en la misma red Wi-Fi
-      (en Windows: <code>ipconfig</code>, en Linux: <code>ip a</code>).</p>
+      (el software de la PC la muestra abajo a la izquierda; también con
+      <code>ipconfig</code> en Windows o <code>ip a</code> en Linux).</p>
+
+    <h2>Cama</h2>
+    <label for="cama">Nombre de la cama</label>
+    <input type="text" id="cama" name="cama" maxlength="32" required placeholder="cama01"
+           pattern="[/ ]*[A-Za-z0-9_\-]+[/ ]*" autocomplete="off" autocapitalize="off" spellcheck="false">
+    <p class="ay">Tiene que ser <b>igual</b> al nombre que se le puso a la cama en el plano
+      del software (ej. <code>cama01</code>). Solo letras, números, <code>-</code> y <code>_</code>.</p>
     <button id="bt">Guardar y conectar</button>
   </form>
   <div id="est"></div>
@@ -99,6 +107,11 @@ $('fm').onsubmit = async e => {
   const p = $('pass').value;
   if (p.length > 0 && p.length < 8) { est('La contraseña debe tener al menos 8 caracteres.', 'er'); return; }
   if (!$('broker').value.trim()) { est('Falta la IP del broker MQTT.', 'er'); return; }
+  const cama = $('cama').value.trim().replace(/^\/+|\/+$/g, '');
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(cama)) {
+    est('Nombre de cama inválido: usá solo letras, números, "-" o "_" (ejemplo: cama01).', 'er'); return;
+  }
+  $('cama').value = cama.toLowerCase();
   $('bt').disabled = true; est('Enviando...', 'pr');
   try {
     const r = await (await fetch('/guardar', { method: 'POST', body: new URLSearchParams(new FormData($('fm'))) })).json();
@@ -133,6 +146,7 @@ async function cargarConfig() {
     if (c.s && !$('ssid').value) $('ssid').value = c.s;
     if (c.b && !$('broker').value) $('broker').value = c.b;
     if (c.p) $('puerto').value = c.p;
+    if (c.c && !$('cama').value) $('cama').value = c.c;
   } catch (e) {}
 }
 

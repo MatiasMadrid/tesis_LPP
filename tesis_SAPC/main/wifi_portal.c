@@ -10,12 +10,16 @@
 //     acceso (AP) "SAPC-Config-XXXX" + servidor DNS + servidor web.
 //     Cualquier dirección que se escriba en el navegador lleva a la
 //     página de configuración, y los celulares la abren solos.
-//   - El usuario elige la red, escribe la contraseña y la IP del equipo
-//     donde corre el broker. La ESP prueba la conexión Wi-Fi, que haya
-//     Internet y que el broker responda; si todo funciona guarda los
-//     datos en NVS, apaga el portal y sigue con el programa.
+//   - El usuario elige la red, escribe la contraseña, la IP del equipo
+//     donde corre el broker y el NOMBRE DE LA CAMA (ej. "cama01"). El
+//     nombre de la cama define los tópicos MQTT ("cama01/vector_datos",
+//     "cama01/offset") y tiene que coincidir con el nombre que se le
+//     puso a la cama en el plano del software de la PC.
+//     La ESP prueba la conexión Wi-Fi, que haya Internet y que el broker
+//     responda; si todo funciona guarda los datos en NVS, apaga el
+//     portal y sigue con el programa.
 //   - Mantener presionado el botón BOOT 5 s borra toda la configuración
-//     y reinicia (para cambiar de red o de broker).
+//     y reinicia (para cambiar de red, de broker o de cama).
 //====================================================================
 #include <string.h>
 #include <stdio.h>
@@ -77,6 +81,11 @@ static const char *TAG = "wifi_portal";
 #define TIMEOUT_BROKER_MS      4000
 #define LARGO_BROKER           64       // máx. 63 caracteres (IP o nombre)
 
+// Nombre de la cama (= prefijo de los tópicos MQTT). Solo letras,
+// números, '-' y '_' (sin espacios, '/', '+' ni '#'), y se guarda en
+// minúsculas, igual que en el software de la PC.
+#define LARGO_CAMA             33       // máx. 32 caracteres
+
 // Botón para borrar la red guardada (GPIO0 = botón BOOT de la placa).
 // -1 = desactivado.
 #define BOTON_RESET_WIFI       0
@@ -107,12 +116,15 @@ static char s_ssid_nuevo[33];
 static char s_pass_nuevo[65];
 static char s_broker_nuevo[LARGO_BROKER];
 static uint16_t s_puerto_nuevo;
+static char s_cama_nuevo[LARGO_CAMA];
 static volatile estado_portal_t s_estado_portal = EST_ESPERANDO;
 static char s_msj_estado[300];
 
 // Broker en uso (leído de NVS o recién cargado desde el portal)
 static char s_broker[LARGO_BROKER];
 static uint16_t s_puerto = PUERTO_MQTT_DEFECTO;
+// Nombre de la cama en uso (leído de NVS o recién cargado desde el portal)
+static char s_cama[LARGO_CAMA];
 
 static httpd_handle_t s_httpd = NULL;
 static volatile bool s_dns_activo = false;
@@ -206,8 +218,17 @@ static bool leer_broker(char *host, size_t lh, uint16_t *puerto) {
     return ok;
 }
 
+static bool leer_cama(char *cama, size_t lc) {
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) return false;
+    bool ok = nvs_get_str(h, "cama", cama, &lc) == ESP_OK && cama[0] != 0;
+    nvs_close(h);
+    return ok;
+}
+
 static void guardar_credenciales(const char *ssid, const char *pass,
-                                 const char *broker, uint16_t puerto) {
+                                 const char *broker, uint16_t puerto,
+                                 const char *cama) {
     nvs_handle_t h;
     if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
         ESP_LOGE(TAG, "No se pudo abrir NVS para guardar la configuración");
@@ -217,15 +238,22 @@ static void guardar_credenciales(const char *ssid, const char *pass,
     nvs_set_str(h, "pass", pass);
     nvs_set_str(h, "broker", broker);
     nvs_set_u16(h, "puerto", puerto);
+    nvs_set_str(h, "cama", cama);
     nvs_commit(h);
     nvs_close(h);
-    ESP_LOGI(TAG, "Red \"%s\" y broker %s:%u guardados en memoria", ssid, broker, puerto);
+    ESP_LOGI(TAG, "Red \"%s\", broker %s:%u y cama \"%s\" guardados en memoria",
+             ssid, broker, puerto, cama);
 }
 
 bool wifi_portal_broker_uri(char *uri, size_t len) {
     if (s_broker[0] == 0) return false;
     int n = snprintf(uri, len, "mqtt://%s:%u", s_broker, s_puerto);
     return n > 0 && n < (int)len;
+}
+
+bool wifi_portal_nombre_cama(char *cama, size_t len) {
+    if (s_cama[0] == 0) return false;
+    return strlcpy(cama, s_cama, len) < len;
 }
 
 void wifi_portal_borrar_credenciales(void) {
@@ -235,7 +263,7 @@ void wifi_portal_borrar_credenciales(void) {
         nvs_commit(h);
         nvs_close(h);
     }
-    ESP_LOGW(TAG, "Configuración guardada borrada (red Wi-Fi y broker)");
+    ESP_LOGW(TAG, "Configuración guardada borrada (red Wi-Fi, broker y cama)");
 }
 
 bool wifi_portal_conectado(void) {
@@ -362,6 +390,25 @@ static bool normalizar_broker(char *host, int *puerto) {
     if (solo_numeros) {                    // si parece IP, que sea una IPv4 válida
         struct in_addr a;
         if (inet_pton(AF_INET, host, &a) != 1) return false;
+    }
+    return true;
+}
+
+// Nombre de la cama: saca espacios y '/' de los extremos, lo pasa a
+// minúsculas y verifica que solo tenga letras, números, '-' o '_'.
+// "/Cama01 " -> "cama01". Devuelve false si queda vacío o es inválido.
+static bool normalizar_cama(char *cama) {
+    char *p = cama;
+    while (*p == ' ' || *p == '/') p++;
+    memmove(cama, p, strlen(p) + 1);
+    size_t n = strlen(cama);
+    while (n > 0 && (cama[n - 1] == ' ' || cama[n - 1] == '/')) cama[--n] = 0;
+
+    if (n == 0 || n >= LARGO_CAMA) return false;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)cama[i];
+        if (!isalnum(c) && c != '-' && c != '_') return false;
+        cama[i] = (char)tolower(c);
     }
     return true;
 }
@@ -549,7 +596,7 @@ static esp_err_t responder_json(httpd_req_t *req, bool ok, const char *msj) {
     return httpd_resp_sendstr(req, out);
 }
 
-// Recibe ssid, pass, broker y puerto (application/x-www-form-urlencoded)
+// Recibe ssid, pass, broker, puerto y cama (application/x-www-form-urlencoded)
 static esp_err_t h_guardar(httpd_req_t *req) {
     char cuerpo[768];
     int total = req->content_len;
@@ -577,10 +624,15 @@ static esp_err_t h_guardar(httpd_req_t *req) {
         return responder_json(req, false, "Falta la IP del broker MQTT.");
     }
     httpd_query_key_value(cuerpo, "puerto", puerto_txt, sizeof(puerto_txt));
+    char cama[100] = "";
+    if (httpd_query_key_value(cuerpo, "cama", cama, sizeof(cama)) != ESP_OK) {
+        return responder_json(req, false, "Falta el nombre de la cama.");
+    }
     url_decode(ssid);
     url_decode(pass);
     url_decode(broker);
     url_decode(puerto_txt);
+    url_decode(cama);
 
     int puerto = puerto_txt[0] ? atoi(puerto_txt) : PUERTO_MQTT_DEFECTO;
     if (!normalizar_broker(broker, &puerto)) {
@@ -588,6 +640,10 @@ static esp_err_t h_guardar(httpd_req_t *req) {
     }
     if (puerto < 1 || puerto > 65535) {
         return responder_json(req, false, "El puerto del broker debe estar entre 1 y 65535 (normalmente 1883).");
+    }
+    if (!normalizar_cama(cama)) {
+        return responder_json(req, false, "Nombre de cama inválido: usá solo letras, números, '-' o '_' "
+                                          "(máx. 32, ejemplo: cama01).");
     }
 
     size_t ls = strlen(ssid), lp = strlen(pass);
@@ -608,6 +664,7 @@ static esp_err_t h_guardar(httpd_req_t *req) {
     strlcpy(s_pass_nuevo, pass, sizeof(s_pass_nuevo));
     strlcpy(s_broker_nuevo, broker, sizeof(s_broker_nuevo));
     s_puerto_nuevo = (uint16_t)puerto;
+    strlcpy(s_cama_nuevo, cama, sizeof(s_cama_nuevo));
     taskEXIT_CRITICAL(&s_lock);
     set_estado(EST_PROBANDO, msj);
     xEventGroupSetBits(s_eventos, BIT_NUEVAS_CRED);
@@ -634,18 +691,21 @@ static esp_err_t h_estado(httpd_req_t *req) {
 }
 
 // Configuración guardada, para precargar el formulario (sin la contraseña):
-// {"s":"ssid","b":"192.168.1.5","p":1883}
+// {"s":"ssid","b":"192.168.1.5","p":1883,"c":"cama01"}
 static esp_err_t h_config(httpd_req_t *req) {
-    char ssid[33] = { 0 }, pass[65] = { 0 }, host[LARGO_BROKER] = { 0 };
+    char ssid[33] = { 0 }, pass[65] = { 0 }, host[LARGO_BROKER] = { 0 }, cama[LARGO_CAMA] = { 0 };
     uint16_t puerto = PUERTO_MQTT_DEFECTO;
     if (!leer_credenciales(ssid, sizeof(ssid), pass, sizeof(pass))) ssid[0] = 0;
     if (!leer_broker(host, sizeof(host), &puerto)) host[0] = 0;
+    if (!leer_cama(cama, sizeof(cama))) cama[0] = 0;
     memset(pass, 0, sizeof(pass));
 
-    char es[200], eb[200], out[480];
+    char es[200], eb[200], ec[100], out[600];
     json_escape(es, sizeof(es), ssid);
     json_escape(eb, sizeof(eb), host);
-    snprintf(out, sizeof(out), "{\"s\":\"%s\",\"b\":\"%s\",\"p\":%u}", es, eb, puerto);
+    json_escape(ec, sizeof(ec), cama);
+    snprintf(out, sizeof(out), "{\"s\":\"%s\",\"b\":\"%s\",\"p\":%u,\"c\":\"%s\"}",
+             es, eb, puerto, ec);
     httpd_resp_set_type(req, "application/json");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_sendstr(req, out);
@@ -799,21 +859,25 @@ void wifi_portal_conectar(void) {
     xTaskCreate(tarea_boton, "boton_wifi", 2048, NULL, 3, NULL);
 #endif
 
-    // 1) Configuración guardada (red Wi-Fi + broker). Hacen falta las dos.
+    // 1) Configuración guardada (red Wi-Fi + broker + cama). Hacen falta las tres.
     //    Con la configuración guardada NO se exige que el broker responda:
     //    el cliente MQTT reintenta solo (la PC puede encenderse después).
     char ssid_g[33] = { 0 }, pass_g[65] = { 0 };
     bool hay_wifi = leer_credenciales(ssid_g, sizeof(ssid_g), pass_g, sizeof(pass_g));
     bool hay_broker = leer_broker(s_broker, sizeof(s_broker), &s_puerto);
-    bool hay_guardada = hay_wifi && hay_broker;
+    bool hay_cama = leer_cama(s_cama, sizeof(s_cama));
+    bool hay_guardada = hay_wifi && hay_broker && hay_cama;
     if (hay_guardada) {
-        ESP_LOGI(TAG, "Red guardada: \"%s\"  Broker: %s:%u", ssid_g, s_broker, s_puerto);
+        ESP_LOGI(TAG, "Red guardada: \"%s\"  Broker: %s:%u  Cama: \"%s\"",
+                 ssid_g, s_broker, s_puerto, s_cama);
         for (int i = 0; i < 2; i++) {
             if (intentar_conexion(ssid_g, pass_g)) return;
         }
         ESP_LOGW(TAG, "No se pudo conectar a la red guardada");
-    } else if (hay_wifi) {
+    } else if (hay_wifi && !hay_broker) {
         ESP_LOGW(TAG, "Hay red guardada pero falta la IP del broker MQTT");
+    } else if (hay_wifi) {
+        ESP_LOGW(TAG, "Hay red guardada pero falta el nombre de la cama");
     } else {
         ESP_LOGW(TAG, "No hay configuración guardada");
     }
@@ -826,13 +890,14 @@ void wifi_portal_conectar(void) {
         EventBits_t b = xEventGroupWaitBits(s_eventos, BIT_NUEVAS_CRED, pdTRUE, pdFALSE,
                                             pdMS_TO_TICKS(1000));
         if (b & BIT_NUEVAS_CRED) {
-            char ssid[33], pass[65], broker[LARGO_BROKER], msj[sizeof(s_msj_estado)];
+            char ssid[33], pass[65], broker[LARGO_BROKER], cama[LARGO_CAMA], msj[sizeof(s_msj_estado)];
             uint16_t puerto;
             taskENTER_CRITICAL(&s_lock);
             strlcpy(ssid, s_ssid_nuevo, sizeof(ssid));
             strlcpy(pass, s_pass_nuevo, sizeof(pass));
             strlcpy(broker, s_broker_nuevo, sizeof(broker));
             puerto = s_puerto_nuevo;
+            strlcpy(cama, s_cama_nuevo, sizeof(cama));
             taskEXIT_CRITICAL(&s_lock);
 
             if (intentar_conexion(ssid, pass)) {
@@ -844,15 +909,16 @@ void wifi_portal_conectar(void) {
                     snprintf(msj, sizeof(msj), "Wi-Fi OK. Probando el broker %s:%u...", broker, puerto);
                     set_estado(EST_PROBANDO, msj);
                     if (probar_broker(broker, puerto, msj, sizeof(msj))) {
-                        guardar_credenciales(ssid, pass, broker, puerto);
+                        guardar_credenciales(ssid, pass, broker, puerto, cama);
                         strlcpy(s_broker, broker, sizeof(s_broker));
                         s_puerto = puerto;
+                        strlcpy(s_cama, cama, sizeof(s_cama));
                         esp_netif_ip_info_t ip;
                         esp_netif_get_ip_info(s_netif_sta, &ip);
                         snprintf(msj, sizeof(msj),
                                  "Conectado a \"%s\" (IP " IPSTR ") y broker %s:%u OK. "
-                                 "Datos guardados. Ya podés cerrar esta página.",
-                                 ssid, IP2STR(&ip.ip), broker, puerto);
+                                 "Cama: \"%s\". Datos guardados. Ya podés cerrar esta página.",
+                                 ssid, IP2STR(&ip.ip), broker, puerto, cama);
                         set_estado(EST_OK, msj);
                         vTaskDelay(pdMS_TO_TICKS(5000));   // tiempo para que la página lo muestre
                         detener_portal();

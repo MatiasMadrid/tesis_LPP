@@ -24,20 +24,32 @@ Pantallas (ver Software.md):
                      12 filas x 8 columnas en tres bloques de 4 x 8; la placa
                      actual llena solo el bloque superior.
     Informes         estado de todas las camas e historial de pacientes, con
-                     el informe de cada uno (mapas promedio/máximo, evolución,
-                     tiempos y exportación a CSV).
+                     el informe de cada uno (ver "Necesidad de usuario.md"):
+                     historial de posiciones y tiempo medio de rotación, zonas
+                     críticas por día o semana, situaciones de riesgo, mapas
+                     promedio/máximo, evolución y exportación a CSV.
 
 El NOMBRE DE LA CAMA es el tópico MQTT. Para la cama "cama01":
-    cama01/vector_datos  ESP32 -> PC : "v0,v1,...,v31", respuesta calibrada en gramos
+    cama01/vector_datos  ESP32 -> PC : "v0,v1,...,v31", respuesta calibrada en gramos,
+                                       promedio móvil de 5 s, cada 5 s
+                                       (calibrando: cada 1 s, sin filtrar)
                                        (-1 = sin calibrar, -2 = saturado),
                                        4 filas x 8 columnas
     cama01/vector_medido ESP32 -> PC : lo que mide cada sensor, sin offset y sin
                                        calibrar, en décimas de cuenta ADC
                                        (99999 = saturado)
+    cama01/vector_presion ESP32 -> PC: cada 10 s, resultado del algoritmo de riesgo:
+                                       presión filtrada en mmHg (-1 = sin calibrar)
+    cama01/posicion      ESP32 -> PC : cada 10 s, "<informada>,<lectura>,<picos>,<ancha>,<pareja>"
+                                       (boca_arriba, de_lado, sin_paciente o indefinida; y
+                                       los tres chequeos, 0 o 1)
+    cama01/vector_nivel  ESP32 -> PC : junto con el anterior, nivel de riesgo 0 a 4
     cama01/offset        PC -> ESP32 : "true"  = leer offset (tarar)
                          ESP32 -> PC : "false" = terminó la lectura
     cama01/calibrar      PC -> ESP32 : "leer" o "sensor,<fila>,<col>,<a>,<b>,<c>"
-                                       (a, b, c en décimas de cuenta ADC)
+                                       (a, b, c en décimas de cuenta ADC);
+                                       "modo,1" / "modo,0" = menú de calibración
+                                       abierto / cerrado
     cama01/calibracion   ESP32 -> PC : "tara,<0|1>", "fin",
                                        "sensor,<fila>,<col>,<a>,<b>,<c>,<log|respaldo>"
                                        o "error,<fila>,<col>,<motivo>"
@@ -46,8 +58,6 @@ El mismo nombre se escribe en el portal de configuración de la placa
 estado de abajo.
 
 Opciones de línea de comandos:
-    --simular            simula una placa por cada cama del plano (para probar
-                         la interfaz sin hardware)
     --broker IP[:PUERTO] usar un broker que corre en otro equipo
 """
 from __future__ import annotations
@@ -107,7 +117,8 @@ import socket
 import sqlite3
 import threading
 import time
-from datetime import datetime
+from collections import namedtuple
+from datetime import datetime, timedelta
 
 import numpy as np
 import paho.mqtt.client as mqtt
@@ -143,6 +154,9 @@ BROKER_PORT = 1883
 SUFIJO_DATOS = "vector_datos"
 SUFIJO_OFFSET = "offset"
 SUFIJO_MEDIDO = "vector_medido"
+SUFIJO_PRESION = "vector_presion"
+SUFIJO_NIVEL = "vector_nivel"
+SUFIJO_POSICION = "posicion"
 SUFIJO_CAL = "calibrar"
 SUFIJO_CAL_RESP = "calibracion"
 # valores especiales de los vectores (igual que el firmware)
@@ -165,27 +179,52 @@ PESOS_CAL_G = (100, 272, 1264)
 PESO_MAX_G = 3000.0               # techo de diseño: por encima (o saturado) se muestra este valor
 PESO_MAX_ESC_G = float(PESOS_CAL_G[2])   # tope de la escala de color
 
-T_SIN_DATOS = 5.0                 # s sin tramas -> la placa se considera desconectada
+T_ENVIO_S = 5.0                   # cada cuánto manda vector_datos la placa (ENVIO_DATOS_S del firmware)
+T_SIN_DATOS = 20.0                # s sin tramas -> la placa se considera desconectada (al tarar
+                                  # puede pasar ~15 s sin mandar: tara + llenado del filtro)
+T_SIN_ALGORITMO = 25.0            # s sin resultado del algoritmo (llega cada 10 s) -> vencido
 T_TARA_MAX = 20.0                 # s máximos esperando que la placa termine de tarar
 T_CAL_MAX = 8.0                   # s máximos esperando a la placa durante la calibración
-N_TRAMAS_CAL = 2                  # tramas (~1 s cada una) que se promedian al registrar un peso
+T_CAL_MODO = 10.0                 # cada cuánto se le repite a la placa que se está calibrando
+N_TRAMAS_CAL = 2                  # tramas (~1 s cada una) de vector_medido que se promedian al registrar un peso
 INTERVALO_GUARDADO_S = 5.0        # cada cuánto se guarda una medición del paciente
 
-# Algoritmo de riesgo (valores iniciales, a ajustar con ensayos):
-# alarma si algún sensor supera UMBRAL_PRESION_G sin interrupción durante
-# T_ALARMA_MIN minutos. Al bajar del umbral el tiempo de ese sensor vuelve a 0.
-UMBRAL_PRESION_G = 272.0          # cierre capilar
-T_ALARMA_MIN = 120.0
-# Para el informe: cambio medio entre mediciones que se toma como cambio de posición
-UMBRAL_CAMBIO_POSICION_G = 100.0
+# Algoritmo de riesgo, etapas E6 a E8 (ver "Algoritmo de detección de riesgo de
+# lesiones por presión.md"). El tiempo de un sensor empieza a contar al llegar a
+# P_CC_MMHG y solo vuelve a 0 si pasa T_ALIVIO_MIN minutos seguidos por debajo de
+# P_ALIVIO_MMHG. T_ALARMA_MIN y T_ALIVIO_MIN se acuerdan con enfermería.
+P_CC_MMHG = 32.0                  # cierre capilar
+P_ALIVIO_MMHG = 25.0              # umbral de alivio
+T_ALIVIO_MIN = 0.25               # alivio sostenido que reinicia el tiempo
+T_ALARMA_MIN = 1.0                # PRUEBA: el valor real es 120.0
+FRACCION_PREALARMA = 0.75         # prealarma a esta fracción de T_ALARMA_MIN
+CAMBIO_POSICION_MMHG = 12.0       # cambio medio del mapa que se guarda como cambio de posición
+UMBRAL_PRESION_G = 272.0          # cierre capilar en gramos (mapa de peso e informe)
+# Para el informe
+MMHG_POR_G = 0.1176               # gramos sobre el sensor de 6,25 cm2 -> mmHg (igual que el firmware)
+T_CORTE_INFORME = 60.0            # s sin mediciones guardadas: ahí se cortó el monitoreo
+PERIODOS_INFORME = [("Últimas 24 horas", 1), ("Últimos 7 días", 7), ("Últimos 15 días", 15),
+                    ("Últimos 30 días", 30), ("Toda la internación", None)]
 
 # Cómo se presenta cada unidad en el informe. Las mediciones anteriores a la
 # calibración se guardaron en voltios y no se pueden pasar a gramos.
 UNIDADES = {
     "g": {"dec": 0, "escala": PESO_MAX_ESC_G, "eje": PESO_MAX_G, "nombre": "Peso por sensor (g)",
-          "umbral": UMBRAL_PRESION_G, "cambio": UMBRAL_CAMBIO_POSICION_G},
+          "umbral": UMBRAL_PRESION_G},
     "V": {"dec": 2, "escala": V_REF, "eje": V_REF, "nombre": "Tensión (V)",
-          "umbral": 1.0, "cambio": 0.30},
+          "umbral": 1.0},
+}
+
+# Algoritmo de riesgo del firmware (ver algoritmo.h): niveles y su presión en mmHg
+COLORES_NIVEL = ["#FFFFFF", "#BBDEFB", "#FFE600", "#FF9800", "#E00000"]
+TEXTOS_NIVEL = ["< 15", "15 – 32", "32 – 60", "60 – 100", "≥ 100"]
+
+# Posición que detecta la placa: cómo se muestra cada una (texto, color)
+POSICIONES = {
+    "boca_arriba": ("BOCA ARRIBA", "#1565C0"),
+    "de_lado": ("DE LADO", "#6A1B9A"),
+    "sin_paciente": ("SIN PACIENTE", "#777777"),
+    "indefinida": ("DETECTANDO...", "#B8860B"),
 }
 
 # Escala de color: blanco (0 g) -> azul -> turquesa -> verde -> amarillo -> rojo
@@ -258,6 +297,12 @@ def fmt_duracion(seg: float) -> str:
     if m:
         return f"{m} min {s:02d} s"
     return f"{s} s"
+
+
+def fmt_cronometro(seg: float) -> str:
+    m, s = divmod(int(max(seg, 0)), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
 def fmt_fecha(ts) -> str:
@@ -342,7 +387,8 @@ CREATE TABLE IF NOT EXISTS eventos (
     paciente_id INTEGER,
     cama TEXT NOT NULL,
     ts REAL NOT NULL,
-    tipo TEXT NOT NULL,                   -- ingreso, alta, tara, calibracion, alarma_inicio, alarma_fin
+    tipo TEXT NOT NULL,                   -- ingreso, alta, tara, calibracion, prealarma, alarma_inicio,
+                                          -- alarma_fin, cambio_posicion, posicion
     detalle TEXT
 );
 """
@@ -568,6 +614,8 @@ class ClienteMQTT(QObject):
     datos = pyqtSignal(str, object)          # cama, vector en gramos (np.ndarray, NaN = sin calibrar)
     tara_terminada = pyqtSignal(str)         # cama
     medido = pyqtSignal(str, object)         # cama, vector en décimas de cuenta (NaN = saturado)
+    algoritmo = pyqtSignal(str, str, object) # cama, SUFIJO_PRESION o SUFIJO_NIVEL, vector (NaN = sin calibrar)
+    posicion = pyqtSignal(str, object)       # cama, campos del mensaje (list)
     calibracion = pyqtSignal(str, object)    # cama, respuesta de la placa separada por comas (list)
     conexion = pyqtSignal(bool)
     aviso = pyqtSignal(str)
@@ -610,7 +658,9 @@ class ClienteMQTT(QObject):
     def _on_connect(self, client, userdata, flags, reason_code, properties=None):
         if reason_code == 0:
             client.subscribe([(f"+/{SUFIJO_DATOS}", 0), (f"+/{SUFIJO_OFFSET}", 1),
-                              (f"+/{SUFIJO_MEDIDO}", 0), (f"+/{SUFIJO_CAL_RESP}", 1)])
+                              (f"+/{SUFIJO_MEDIDO}", 0), (f"+/{SUFIJO_CAL_RESP}", 1),
+                              (f"+/{SUFIJO_PRESION}", 0), (f"+/{SUFIJO_NIVEL}", 0),
+                              (f"+/{SUFIJO_POSICION}", 0)])
             print(f"[MQTT] Conectado a {self.host}:{self.puerto}")
             self.conexion.emit(True)
         else:
@@ -630,6 +680,13 @@ class ClienteMQTT(QObject):
             if texto.lower() == "false":         # "true" es el eco de nuestra orden
                 self.tara_terminada.emit(cama)
             return
+        if tipo == SUFIJO_POSICION:
+            campos = texto.split(",")
+            if len(campos) == 5 and campos[0] in POSICIONES and campos[1] in POSICIONES:
+                self.posicion.emit(cama, campos)
+            else:
+                self.aviso.emit(f"Posición inválida de '{cama}': {texto}")
+            return
         if tipo == SUFIJO_CAL_RESP:
             self.calibracion.emit(cama, texto.split(","))
             return
@@ -645,140 +702,152 @@ class ClienteMQTT(QObject):
             v = np.array(valores)
             v[v == TX_MEDIDO_SATURADO] = np.nan
             self.medido.emit(cama, v)
+        elif tipo in (SUFIJO_PRESION, SUFIJO_NIVEL):
+            v = np.array(valores)
+            v[v == TX_SIN_CALIBRAR] = np.nan
+            self.algoritmo.emit(cama, tipo, v)
         else:
             self.datos.emit(cama, trama_a_gramos(valores))
 
 
 # ======================================================================
-# 6. SIMULADOR DE PLACAS (opción --simular)
-# ======================================================================
-class SimuladorPlacas(threading.Thread):
-    """Publica tramas parecidas a las del firmware para cada cama del plano."""
-
-    def __init__(self, host: str, puerto: int):
-        super().__init__(daemon=True)
-        self.host, self.puerto = host, puerto
-        self.camas = []
-        self.lock = threading.Lock()
-        self.tarado = set()
-        rng = np.random.default_rng(1)
-        # cuánto se aparta la respuesta de cada sensor de la típica
-        self.escala = rng.uniform(0.75, 1.25, N_SENSORES)
-        self.calibrados = {}                     # cama -> {sensor: (a, b, c, modo)}
-        self.apoyado = {}                        # cama -> (sensor, gramos): peso de calibración puesto
-
-    def apoyar(self, cama: str, sensor, gramos: float):
-        """El menú de calibración avisa qué peso se puso (sensor None = terminó)."""
-        with self.lock:
-            if sensor is None:
-                self.apoyado.pop(cama, None)
-            else:
-                self.apoyado[cama] = (sensor, gramos)
-
-    def set_camas(self, nombres):
-        with self.lock:
-            self.camas = list(nombres)
-
-    def _on_message(self, client, userdata, msg):
-        cama, tipo = msg.topic.split("/")
-        if tipo == SUFIJO_CAL:
-            for resp in self._calibrar(cama, msg.payload.decode(errors="ignore").strip()):
-                client.publish(f"{cama}/{SUFIJO_CAL_RESP}", resp, qos=1)
-            return
-        if msg.payload.decode(errors="ignore").strip().lower() == "true":
-            def terminar():
-                time.sleep(1.5)
-                self.tarado.add(cama)
-                client.publish(f"{cama}/{SUFIJO_OFFSET}", "false", qos=1)
-            threading.Thread(target=terminar, daemon=True).start()
-
-    def _calibrar(self, cama: str, orden: str):
-        """Respuestas a una orden de calibración, como las del firmware."""
-        def texto(s):
-            return "sensor,{},{},{},{},{},{}".format(*divmod(s, N_COLS), *calibrados[s])
-
-        calibrados = self.calibrados.setdefault(cama, {})
-        if orden == "leer":
-            return [f"tara,{int(cama in self.tarado)}", *map(texto, sorted(calibrados)), "fin"]
-        f, c, va, vb, vc = (int(x) for x in orden.split(",")[1:])
-        if cama not in self.tarado:
-            return [f"error,{f},{c},sin_tara"]
-        if not 0 < va < vb < vc:
-            return [f"error,{f},{c},no_creciente"]
-        pa, pb, pc = PESOS_CAL_G
-        modo = "respaldo" if (vb - va) / (vc - vb) <= (pb - pa) / (pc - pb) else "log"
-        calibrados[f * N_COLS + c] = (va, vb, vc, modo)
-        return [texto(f * N_COLS + c)]
-
-    def _decimas(self, gramos):
-        """Lectura sin offset de cada sensor con ese peso (curva de logica_normalizacion.md)."""
-        g = np.maximum(gramos, 0.0)
-        voltios = np.where(g < 1, 0.0, -0.6565 + 0.2574 * np.log(g + 371.8)) * self.escala
-        return np.clip(voltios * ADC_MAX / V_REF, 0, ADC_MAX) * 10
-
-    def run(self):
-        cli = _nuevo_cliente_paho("sapc-simulador")
-        cli.on_message = self._on_message
-        cli.on_connect = lambda c, *a: c.subscribe([(f"+/{SUFIJO_OFFSET}", 1),
-                                                    (f"+/{SUFIJO_CAL}", 1)])
-        cli.connect_async(self.host, self.puerto)
-        cli.loop_start()
-        base = np.zeros((N_FILAS, N_COLS))
-        base[:, 1:7] = 150                       # anillo de presión baja (g)
-        base[1:3, 2:6] = 900                     # centro con presión alta (g)
-        rng = np.random.default_rng()
-        k = 0
-        while True:
-            time.sleep(1.0)
-            k += 1
-            if not cli.is_connected():
-                continue
-            with self.lock:
-                camas = list(self.camas)
-            for i, cama in enumerate(camas):
-                # cada 60 s el "paciente" se corre una columna (cambio de posición)
-                patron = np.roll(base, ((k // 60) + i) % 2, axis=1).ravel()
-                with self.lock:
-                    apoyado = self.apoyado.get(cama)
-                if apoyado:                      # calibrando: solo el peso de referencia
-                    patron = np.zeros(N_SENSORES)
-                    patron[apoyado[0]] = apoyado[1]
-                else:
-                    patron = patron + rng.integers(-10, 11, N_SENSORES) * (patron > 0)
-                cal = self.calibrados.get(cama, {})
-                datos = [round(g) if s in cal else TX_SIN_CALIBRAR for s, g in enumerate(patron)]
-                medido = np.rint(self._decimas(patron)).astype(int)
-                cli.publish(f"{cama}/{SUFIJO_DATOS}", ",".join(map(str, datos)))
-                cli.publish(f"{cama}/{SUFIJO_MEDIDO}", ",".join(map(str, medido)))
-
-
-# ======================================================================
 # 7. ESTADO DE CADA CAMA Y ALGORITMO DE RIESGO
 # ======================================================================
+REPOSO, CONTANDO, ALIVIANDO, EN_ALARMA = range(4)      # estados del contador de un sensor (E6)
+
+
+class Region:
+    """Sensores vecinos que no están en reposo (E7)."""
+
+    def __init__(self, sensores, t: float, p_max: float):
+        self.sensores = sensores             # índices
+        self.t = t                           # s: el mayor de sus sensores
+        self.p_max = p_max                   # mmHg
+        self.alarma = t >= T_ALARMA_MIN * 60
+        self.prealarma = not self.alarma and t >= FRACCION_PREALARMA * T_ALARMA_MIN * 60
+
+    def donde(self) -> str:
+        if len(self.sensores) == 1:
+            return f"sensor {nombre_sensor(self.sensores[0])}"
+
+        def rango(letra, v):
+            return f"{letra}{min(v)}" + (f"–{letra}{max(v)}" if max(v) > min(v) else "")
+        return (f"{len(self.sensores)} sensores en {rango('F', [s // N_COLS for s in self.sensores])}, "
+                f"{rango('C', [s % N_COLS for s in self.sensores])}")
+
+    def texto(self) -> str:
+        return f"{self.donde()} · máximo {self.p_max:.0f} mmHg · {fmt_duracion(self.t)}"
+
+
+def agrupar_regiones(activos):
+    """Agrupa los sensores activos (bool por sensor) que se tocan por un lado."""
+    pendientes = {int(s) for s in np.flatnonzero(activos)}
+    grupos = []
+    while pendientes:
+        por_ver, grupo = [pendientes.pop()], []
+        while por_ver:
+            s = por_ver.pop()
+            grupo.append(s)
+            f, c = divmod(s, N_COLS)
+            for vf, vc in ((f - 1, c), (f + 1, c), (f, c - 1), (f, c + 1)):
+                vecino = vf * N_COLS + vc
+                if 0 <= vf < N_FILAS and 0 <= vc < N_COLS and vecino in pendientes:
+                    pendientes.remove(vecino)
+                    por_ver.append(vecino)
+        grupos.append(sorted(grupo))
+    return sorted(grupos)
+
+
 class EstadoCama:
     def __init__(self):
         self.valores = None                  # último vector (g; NaN = sin calibrar)
         self.t_ultimo = None
+        # último resultado del algoritmo de la placa (NaN = sin calibrar)
+        self.presion = None                  # mmHg
+        self.nivel = None                    # 0 a 4
+        self.t_algoritmo = None
+        self.posicion = None                 # último mensaje de posición de la placa (campos)
+        self.t_posicion = None
+        self.posicion_registrada = None      # última que se guardó como evento del paciente
+        self.presion_nueva = None            # llegó la presión, falta el nivel
         self.n_tramas = 0
         self.tarando = False
         self.t_tara = 0.0
         self.calibrando = False
-        self.t_presion = np.zeros(N_SENSORES)  # s seguidos sobre el umbral, por sensor
-        self.alarma = False
+        self.reiniciar_riesgo()
         self.t_guardado = 0.0
 
     def conectada(self) -> bool:
         return self.t_ultimo is not None and time.time() - self.t_ultimo < T_SIN_DATOS
 
-    def reiniciar_riesgo(self):
-        self.t_presion[:] = 0
-        self.alarma = False
+    def vigilada(self) -> bool:
+        """Está llegando el resultado del algoritmo: sin él no puede haber alarmas."""
+        return self.t_algoritmo is not None and time.time() - self.t_algoritmo <= T_SIN_ALGORITMO
 
-    def actualizar_riesgo(self, valores, dt: float) -> bool:
-        """Acumula el tiempo bajo presión de cada sensor. Devuelve el nuevo estado de alarma."""
-        sobre = valores >= UMBRAL_PRESION_G         # NaN (sin calibrar) no cuenta
-        self.t_presion = np.where(sobre, self.t_presion + dt, 0.0)
-        return bool((self.t_presion >= T_ALARMA_MIN * 60).any())
+    @property
+    def alarma(self) -> bool:
+        return any(r.alarma for r in self.regiones)
+
+    @property
+    def prealarma(self) -> bool:
+        return any(r.prealarma for r in self.regiones)
+
+    def tiempo_riesgo(self) -> float:
+        """Mayor tiempo bajo presión (s), avanzando también entre un resultado y otro."""
+        t = float(self.t_presion.max())
+        if self.con_paciente and (self.estado_sensor != REPOSO).any():
+            t += min(time.time() - self.t_algoritmo, T_SIN_ALGORITMO)
+        # la alarma la decide el próximo resultado: hasta entonces no se pasa del máximo
+        return t if self.alarma else min(t, T_ALARMA_MIN * 60)
+
+    def reiniciar_riesgo(self):
+        self.estado_sensor = np.full(N_SENSORES, REPOSO)
+        self.t_presion = np.zeros(N_SENSORES)    # s acumulados bajo presión, por sensor
+        self.t_alivio = np.zeros(N_SENSORES)     # s seguidos de alivio, por sensor
+        self.regiones = []
+        self.posicion_registrada = None
+        self.con_paciente = False                # el último resultado es de este paciente
+
+    def _contar_tiempo(self, i: int, p: float, dt: float):
+        """E6: contador de tiempo del sensor i, que ahora tiene presión p (mmHg)."""
+        if np.isnan(p):                          # sin calibrar: no se sabe, queda como está
+            return
+        if self.estado_sensor[i] == REPOSO:
+            if p >= P_CC_MMHG:
+                self.estado_sensor[i] = CONTANDO
+            return
+        self.t_presion[i] += dt                  # también durante el alivio
+        if p < P_ALIVIO_MMHG:
+            self.t_alivio[i] += dt
+            if self.t_alivio[i] >= T_ALIVIO_MIN * 60:         # alivio sostenido: reinicio
+                self.estado_sensor[i] = REPOSO
+                self.t_presion[i] = self.t_alivio[i] = 0.0
+                return
+        else:
+            self.t_alivio[i] = 0.0               # alivio interrumpido
+        if self.t_presion[i] >= T_ALARMA_MIN * 60:
+            self.estado_sensor[i] = EN_ALARMA
+        else:
+            self.estado_sensor[i] = ALIVIANDO if p < P_ALIVIO_MMHG else CONTANDO
+
+    def actualizar_riesgo(self, dt: float):
+        """E6 a E8 con el último resultado de la placa, dt segundos después del anterior.
+
+        Devuelve (alarmas, prealarmas): las regiones que recién entran en cada una. Una
+        región que comparte sensores con otra que ya avisó es el mismo apoyo: no repite.
+        """
+        for i, p in enumerate(self.presion):
+            self._contar_tiempo(i, p, dt)
+
+        en_alarma = {s for r in self.regiones if r.alarma for s in r.sensores}
+        avisados = en_alarma | {s for r in self.regiones if r.prealarma for s in r.sensores}
+        self.regiones = []
+        for sensores in agrupar_regiones(self.estado_sensor != REPOSO):
+            p = self.presion[sensores]
+            p_max = float(np.nanmax(p)) if not np.isnan(p).all() else float("nan")
+            self.regiones.append(Region(sensores, float(self.t_presion[sensores].max()), p_max))
+        return ([r for r in self.regiones if r.alarma and en_alarma.isdisjoint(r.sensores)],
+                [r for r in self.regiones if r.prealarma and avisados.isdisjoint(r.sensores)])
 
 
 # ======================================================================
@@ -800,6 +869,7 @@ class ItemCama(QGraphicsItem):
         self.patologia = None
         self.conectada = False
         self.alarma = False
+        self.prealarma = False
         self.parpadeo = False
         self.setPos(x, y)
         self.setAcceptHoverEvents(True)
@@ -819,10 +889,12 @@ class ItemCama(QGraphicsItem):
         self.rot = (self.rot + 90) % 360
         self.update()
 
-    def set_estado(self, paciente, patologia, conectada, alarma, parpadeo):
-        nuevo = (paciente, patologia, conectada, alarma, parpadeo)
-        if nuevo != (self.paciente, self.patologia, self.conectada, self.alarma, self.parpadeo):
-            self.paciente, self.patologia, self.conectada, self.alarma, self.parpadeo = nuevo
+    def set_estado(self, paciente, patologia, conectada, alarma, prealarma, parpadeo):
+        nuevo = (paciente, patologia, conectada, alarma, prealarma, parpadeo)
+        if nuevo != (self.paciente, self.patologia, self.conectada, self.alarma, self.prealarma,
+                     self.parpadeo):
+            (self.paciente, self.patologia, self.conectada, self.alarma, self.prealarma,
+             self.parpadeo) = nuevo
             self.actualizar_tooltip()
             self.update()
 
@@ -830,6 +902,8 @@ class ItemCama(QGraphicsItem):
         pac = self.paciente or "Sin paciente"
         placa = "conectada" if self.conectada else "sin datos"
         extra = "<br><b style='color:#C00000'>¡ALARMA DE PRESIÓN!</b>" if self.alarma else ""
+        if self.prealarma and not self.alarma:
+            extra = "<br><b style='color:#E65100'>Prealarma de presión</b>"
         self.setToolTip(f"<b>{self.nombre}</b><br>{pac}<br><small>Placa: {placa}</small>{extra}")
 
     def _dibujar_icono(self, painter, zona: QRectF):
@@ -856,6 +930,8 @@ class ItemCama(QGraphicsItem):
             fondo = QColor("#FF6B6B")
         elif self.alarma:
             fondo = QColor("#FFC9C9")
+        elif self.prealarma:
+            fondo = QColor("#FFD9A0")
         elif self.paciente:
             fondo = QColor("#CFE3FF")
         else:
@@ -1191,18 +1267,20 @@ class MapaPresion(QWidget):
             for c in range(cols):
                 celda = QRectF(x0 + c * lado, y_fila(r), lado, lado)
                 hay_dato = m is not None and not np.isnan(m[r, c])
-                fondo = color_presion(m[r, c]) if hay_dato else QColor("white")
+                fondo = self.color_celda(r, c, m[r, c]) if hay_dato else QColor("white")
                 p.setPen(QPen(QColor("#9E9E9E" if r < N_FILAS else "#D0D0D0"), 1))
                 p.setBrush(fondo)
                 p.drawRect(celda)
                 if hay_dato:
                     p.setPen(color_texto(fondo))
-                    p.drawText(celda, Qt.AlignCenter, fmt_peso(m[r, c]))
+                    p.drawText(celda, Qt.AlignCenter, self.texto_celda(r, c, m[r, c]))
                 elif m is not None and r < N_FILAS:     # sensor sin calibrar
                     p.setPen(QColor("#999999"))
                     p.drawText(celda, Qt.AlignCenter, "S/C")
-                if tp is not None and not np.isnan(tp[r, c]) and tp[r, c] >= T_ALARMA_MIN * 60:
-                    p.setPen(QPen(QColor("#C00000"), 4))
+                # borde rojo: alarma; naranja oscuro: prealarma (NaN no entra)
+                if tp is not None and tp[r, c] >= FRACCION_PREALARMA * T_ALARMA_MIN * 60:
+                    en_alarma = tp[r, c] >= T_ALARMA_MIN * 60
+                    p.setPen(QPen(QColor("#7F0000" if en_alarma else "#E65100"), 4))
                     p.setBrush(Qt.NoBrush)
                     p.drawRect(celda.adjusted(2, 2, -2, -2))
 
@@ -1230,7 +1308,18 @@ class MapaPresion(QWidget):
             p.fillRect(activa, QColor(255, 255, 255, 170))
             self._cartel(p, activa, self.texto_estado, QColor("#C00000"))
 
-        # barra de colores
+        p.setFont(f2)
+        self.dibujar_escala(p, y0, alto_total)
+        p.end()
+
+    def color_celda(self, fila: int, col: int, valor: float) -> QColor:
+        return color_presion(valor)
+
+    def texto_celda(self, fila: int, col: int, valor: float) -> str:
+        return fmt_peso(valor)
+
+    def dibujar_escala(self, p: QPainter, y0: float, alto_total: float):
+        """Barra de colores, a la derecha del mapa."""
         bx, by, bh = self.width() - self.MARGEN_BARRA + 20, y0, alto_total
         grad = QLinearGradient(0, by + bh, 0, by)
         for i, col in enumerate(COLORES_ESCALA):
@@ -1238,12 +1327,117 @@ class MapaPresion(QWidget):
         p.setPen(QPen(QColor("#555555"), 1))
         p.setBrush(QBrush(grad))
         p.drawRect(QRectF(bx, by, 16, bh))
-        p.setFont(f2)
         for v in (0, UMBRAL_PRESION_G, PESO_MAX_ESC_G / 2, PESO_MAX_ESC_G * 0.75, PESO_MAX_ESC_G):
             y = by + bh - v / PESO_MAX_ESC_G * bh
             p.drawLine(QLineF(bx + 16, y, bx + 20, y))
             p.drawText(QRectF(bx + 22, y - 8, 50, 16), Qt.AlignVCenter | Qt.AlignLeft, f"{v:.0f} g")
+
+
+class BarraTiempo(QWidget):
+    """Tiempo bajo presión: barra de verde a rojo que se completa al llegar a la alarma,
+    con el contador y un cronómetro al costado."""
+    COLORES = ["#2DB82D", "#FFE600", "#FF9800", "#E00000"]
+    ANCHO_CONTADOR = 240
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.t = None                        # s; None = sin paciente
+        self.alarma = False
+        self.setFixedHeight(46)
+
+    def mostrar(self, t, alarma=False):
+        self.t, self.alarma = t, alarma
+        self.update()
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        total = T_ALARMA_MIN * 60
+        barra = QRectF(2, 9, self.width() - self.ANCHO_CONTADOR - 14, self.height() - 18)
+
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#E4E4E4"))
+        p.drawRoundedRect(barra, 8, 8)
+        if self.t:
+            grad = QLinearGradient(barra.left(), 0, barra.right(), 0)
+            for i, color in enumerate(self.COLORES):
+                grad.setColorAt(i / (len(self.COLORES) - 1), QColor(color))
+            p.save()
+            p.setClipRect(QRectF(0, 0, barra.left() + barra.width() * min(self.t / total, 1.0),
+                                 self.height()))
+            p.setBrush(QBrush(grad))
+            p.drawRoundedRect(barra, 8, 8)
+            p.restore()
+        p.setPen(QPen(QColor("#555555"), 1.5))
+        p.setBrush(Qt.NoBrush)
+        p.drawRoundedRect(barra, 8, 8)
+        if self.t is None:
+            p.drawText(barra, Qt.AlignCenter, "Sin paciente: el tiempo no se cuenta")
+
+        color = QColor("#999999") if self.t is None else QColor("#C00000" if self.alarma else "#333333")
+        x = barra.right() + 14
+        self._cronometro(p, x + 13, self.height() / 2 + 3, 12, color)
+        f = QFont()
+        f.setPixelSize(20)
+        f.setBold(True)
+        p.setFont(f)
+        p.setPen(color)
+        texto = "--:--" if self.t is None else fmt_cronometro(self.t)
+        p.drawText(QRectF(x + 34, 0, self.ANCHO_CONTADOR - 34, self.height()),
+                   Qt.AlignVCenter | Qt.AlignLeft, f"{texto} / {fmt_cronometro(total)}")
         p.end()
+
+    def _cronometro(self, p: QPainter, cx: float, cy: float, r: float, color: QColor):
+        """Ícono de cronómetro; la aguja da una vuelta por minuto."""
+        p.save()
+        p.translate(cx, cy)
+        p.setBrush(QColor("white"))
+        p.setPen(QPen(color, 2.5, Qt.SolidLine, Qt.RoundCap))
+        p.drawEllipse(QRectF(-r, -r, 2 * r, 2 * r))
+        p.drawLine(QLineF(0, -r, 0, -r - 4))             # pulsador
+        p.drawLine(QLineF(-4, -r - 5, 4, -r - 5))
+        p.drawLine(QLineF(r * 0.78, -r * 0.78, r * 0.98, -r * 0.98))
+        p.rotate(((self.t or 0) % 60) * 6)
+        p.drawLine(QLineF(0, 0, 0, -r * 0.62))
+        p.restore()
+
+
+class MapaAlgoritmo(MapaPresion):
+    """Resultado del algoritmo de la placa: presión filtrada (mmHg), con el color de su nivel."""
+    MARGEN_BARRA = 110
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.nivel = None
+
+    def mostrar_resultado(self, presion, nivel, texto_estado="", vencido=False, t_presion=None):
+        self.nivel = nivel
+        self.mostrar(presion, t_presion, texto_estado=texto_estado, vencido=vencido)
+
+    def _nivel(self, fila: int, col: int):
+        """Nivel de la celda, o None si no hay dato."""
+        n = self.nivel[fila * N_COLS + col]
+        return None if np.isnan(n) else int(min(max(n, 0), len(COLORES_NIVEL) - 1))
+
+    def color_celda(self, fila, col, valor):
+        n = self._nivel(fila, col)
+        return QColor("white" if n is None else COLORES_NIVEL[n])
+
+    def texto_celda(self, fila, col, valor):
+        n = self._nivel(fila, col)
+        return f"{valor:.0f}" if n is None else f"{valor:.0f}\nN{n}"
+
+    def dibujar_escala(self, p, y0, alto_total):
+        bx = self.width() - self.MARGEN_BARRA + 15
+        p.setPen(QColor("#555555"))
+        p.drawText(QRectF(bx, y0 - 20, 90, 18), Qt.AlignVCenter | Qt.AlignLeft, "mmHg")
+        for n, (color, texto) in enumerate(zip(COLORES_NIVEL, TEXTOS_NIVEL)):
+            y = y0 + (len(COLORES_NIVEL) - 1 - n) * 42         # el más alto arriba
+            p.setPen(QPen(QColor("#555555"), 1))
+            p.setBrush(QColor(color))
+            p.drawRect(QRectF(bx, y, 18, 34))
+            p.drawText(QRectF(bx + 24, y, 70, 34), Qt.AlignVCenter | Qt.AlignLeft,
+                       f"Nivel {n}\n{texto}")
 
 
 class MapaCalibracion(MapaPresion):
@@ -1423,6 +1617,8 @@ class DialogoCalibracion(QDialog):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._tic)
         self.timer.start(300)
+        self.t_modo = 0.0
+        self._avisar_modo()
         self._ordenar("leer", "leer")
         self._elegir(0, 0)
 
@@ -1438,8 +1634,6 @@ class DialogoCalibracion(QDialog):
         if self.muestras is None and not self.por_enviar:
             self.sensor, self.peso = s, peso
             self.tabla.scrollToItem(self.tabla.item(s, 0))
-            if self.v.simulador:
-                self.v.simulador.apoyar(self.cama, s, PESOS_CAL_G[peso])
             self._refrescar()
 
     def _registrar(self):
@@ -1485,6 +1679,12 @@ class DialogoCalibracion(QDialog):
             return False
         self.orden, self.t_orden = orden, time.time()
         return True
+
+    def _avisar_modo(self):
+        """Mientras el menú está abierto la placa manda los pesos cada 1 s y sin filtrar."""
+        if time.time() - self.t_modo >= T_CAL_MODO:
+            self.t_modo = time.time()
+            self.v.mqtt.ordenar_calibracion(self.cama, "modo,1")
 
     def _enviar(self):
         if not self._ocupado():
@@ -1565,10 +1765,9 @@ class DialogoCalibracion(QDialog):
     def _cerrar(self):
         """Deja de escuchar a la placa."""
         self.timer.stop()
+        self.v.mqtt.ordenar_calibracion(self.cama, "modo,0")
         self.v.mqtt.calibracion.disconnect(self._on_respuesta)
         self.v.mqtt.medido.disconnect(self._on_medido)
-        if self.v.simulador:
-            self.v.simulador.apoyar(self.cama, None, 0)
 
     def _abandonar(self, texto: str):
         self._cerrar()
@@ -1587,6 +1786,7 @@ class DialogoCalibracion(QDialog):
     # ---------- pantalla ----------
     def _tic(self):
         ahora = time.time()
+        self._avisar_modo()
         if self.orden is not None and ahora - self.t_orden > T_CAL_MAX:
             inicio, self.orden, self.por_enviar = self.orden == "leer", None, []
             if inicio:
@@ -1667,21 +1867,125 @@ class DialogoCalibracion(QDialog):
                 poner(s, self.COL_ESTADO, "Calibrado", "#2E7D32")
 
 
-def _segundos_en_alarma(eventos, hasta: float) -> float:
-    total, inicio = 0.0, None
-    for ev in eventos:
-        if ev["tipo"] == "alarma_inicio" and inicio is None:
-            inicio = ev["ts"]
-        elif ev["tipo"] in ("alarma_fin", "alta") and inicio is not None:
-            total += ev["ts"] - inicio
-            inicio = None
-    if inicio is not None:
-        total += hasta - inicio
+Posicion = namedtuple("Posicion", "pos ini fin rotacion")       # rotacion: terminó en un cambio de posición
+Apoyo = namedtuple("Apoyo", "sensor ini fin p_max")            # sensor sobre el cierre capilar
+Alarma = namedtuple("Alarma", "ini fin cortada")               # cortada: no se registró el final
+
+
+def tramos_monitoreo(ts):
+    """[(primera, última)] posición en ts de cada tramo sin cortes del monitoreo."""
+    if not len(ts):
+        return []
+    cortes = np.flatnonzero(np.diff(ts) > T_CORTE_INFORME)
+    return list(zip([0, *(cortes + 1)], [*cortes, len(ts) - 1]))
+
+
+def historial_posiciones(eventos, ts, fin: float):
+    """Posiciones detectadas por la placa, en orden y sin el tiempo no monitoreado.
+
+    "rotacion" es True si la posición terminó porque el paciente pasó a la otra; no
+    cuentan como rotación levantarse de la cama ni un corte del monitoreo.
+    """
+    cambios = []
+    for e in eventos:
+        if e["tipo"] == "posicion" and (not cambios or cambios[-1][0] != e["detalle"]):
+            cambios.append((e["detalle"], e["ts"]))
+    tramos = [(ts[a], ts[b]) for a, b in tramos_monitoreo(ts)]
+    partes = []
+    for k, (pos, ini) in enumerate(cambios):
+        hasta = cambios[k + 1][1] if k + 1 < len(cambios) else fin
+        for a, b in tramos:
+            if min(b, hasta) > max(a, ini):
+                partes.append((pos, float(max(a, ini)), float(min(b, hasta))))
+    lista = []
+    for k, (pos, a, b) in enumerate(partes):
+        sig = partes[k + 1] if k + 1 < len(partes) else None
+        rota = (sig is not None and sig[1] - b <= T_CORTE_INFORME and sig[0] != pos
+                and "sin_paciente" not in (pos, sig[0]))
+        lista.append(Posicion(pos, a, b, rota))
+    return lista
+
+
+def apoyos_criticos(ts, gramos):
+    """Veces que cada sensor estuvo sobre el cierre capilar, con la regla de E6.
+
+    Empieza al llegar a P_CC_MMHG y termina cuando baja de P_ALIVIO_MMHG durante
+    T_ALIVIO_MIN (se toma el momento en que empezó a bajar) o se corta el monitoreo.
+    """
+    presion = gramos * MMHG_POR_G
+    # 2 = sobre el cierre capilar, 0 = aliviado, 1 = intermedio o sin dato (no cambia el estado)
+    clase = np.ones(presion.shape, dtype=np.int8)
+    clase[presion >= P_CC_MMHG] = 2
+    clase[presion < P_ALIVIO_MMHG] = 0
+    lista = []
+    for a, b in tramos_monitoreo(ts):
+        for s in range(presion.shape[1]):
+            c = clase[a:b + 1, s]
+            if not (c == 2).any():
+                continue
+            inicios = np.concatenate(([0], np.flatnonzero(np.diff(c)) + 1)) + a
+            ini = None
+            for k, i in enumerate(inicios):
+                hasta = inicios[k + 1] if k + 1 < len(inicios) else b
+                if ini is None:
+                    if clase[i, s] == 2:
+                        ini = i
+                elif clase[i, s] == 0 and ts[hasta] - ts[i] >= T_ALIVIO_MIN * 60:
+                    lista.append(Apoyo(s, float(ts[ini]), float(ts[i]),
+                                       float(np.nanmax(presion[ini:i + 1, s]))))
+                    ini = None
+            if ini is not None:
+                lista.append(Apoyo(s, float(ts[ini]), float(ts[b]),
+                                   float(np.nanmax(presion[ini:b + 1, s]))))
+    return lista
+
+
+def duracion_alarmas(eventos, ts, fin: float) -> dict:
+    """id del evento alarma_inicio -> Alarma. Si no hay alarma_fin, dura hasta que se cortó el monitoreo."""
+    finales = [e["ts"] for e in eventos if e["tipo"] in ("alarma_fin", "alta")]
+    tramos = [(ts[a], ts[b]) for a, b in tramos_monitoreo(ts)]
+    salida = {}
+    for e in eventos:
+        if e["tipo"] != "alarma_inicio":
+            continue
+        termina = min((t for t in finales if t >= e["ts"]), default=None)
+        corte = next((b for a, b in tramos if a - T_CORTE_INFORME <= e["ts"] <= b + T_CORTE_INFORME),
+                     e["ts"])
+        limite = fin if termina is None else termina
+        cortada = limite - corte > T_CORTE_INFORME
+        salida[e["id"]] = Alarma(e["ts"], float(max(corte, e["ts"])) if cortada else limite, cortada)
+    return salida
+
+
+def segundos_en_alarma(alarmas) -> float:
+    """Tiempo con alguna alarma activa (las simultáneas se cuentan una sola vez)."""
+    total, hasta = 0.0, 0.0
+    for a in sorted(alarmas, key=lambda a: a.ini):
+        total += max(0.0, a.fin - max(a.ini, hasta))
+        hasta = max(hasta, a.fin)
     return total
 
 
+def inicio_del_dia(ts: float) -> datetime:
+    return datetime.fromtimestamp(ts).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def inicio_de_semana(ts: float) -> datetime:
+    dia = inicio_del_dia(ts)
+    return dia - timedelta(days=dia.weekday())
+
+
+def _lienzo(fig):
+    """Figura de matplotlib -> widget de Qt."""
+    try:
+        from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+    except ImportError:
+        from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg
+    return FigureCanvasQTAgg(fig)
+
+
 class DialogoInforme(QDialog):
-    """Informe de un paciente: datos, tiempos, mapas promedio/máximo y evolución."""
+    """Informe de un paciente: resumen, posiciones y rotación, zonas críticas, riesgo y mapas."""
 
     def __init__(self, bd: BaseDatos, pid: int, parent=None):
         super().__init__(parent)
@@ -1710,21 +2014,38 @@ class DialogoInforme(QDialog):
         lay.addWidget(cab)
 
         n = len(self.ts)
-        filas = [("Tiempo monitoreado", fmt_duracion(fin - pac["ts_ingreso"])),
-                 ("Mediciones guardadas", f"{n} (una cada {INTERVALO_GUARDADO_S:g} s)"),
-                 ("Tiempo total en alarma", fmt_duracion(_segundos_en_alarma(eventos, fin))),
+        self.fin = fin
+        self.eventos = eventos
+        self.posiciones = historial_posiciones(eventos, self.ts, fin)
+        self.apoyos = apoyos_criticos(self.ts, self.m) if unidad == "g" else []
+        self.alarmas = duracion_alarmas(eventos, self.ts, fin)
+
+        rotaciones = [p.fin - p.ini for p in self.posiciones if p.rotacion]
+        por_zona = {}
+        for a in self.apoyos:
+            por_zona[a.sensor] = por_zona.get(a.sensor, 0.0) + a.fin - a.ini
+        monitoreado = sum(self.ts[b] - self.ts[a] for a, b in tramos_monitoreo(self.ts))
+        filas = [("Tiempo desde el ingreso", fmt_duracion(fin - pac["ts_ingreso"])),
+                 ("Tiempo monitoreado", f"{fmt_duracion(monitoreado)} ({n} mediciones)"),
+                 ("Cambios de posición", str(len(rotaciones))),
+                 ("Tiempo medio de rotación",
+                  fmt_duracion(np.mean(rotaciones)) if rotaciones else "—"),
+                 ("Tiempo total en alarma", fmt_duracion(segundos_en_alarma(self.alarmas.values()))),
+                 ("Alarmas / prealarmas", " / ".join(
+                     str(sum(1 for e in eventos if e["tipo"] == t)) for t in ("alarma_inicio", "prealarma"))),
                  ("Taras realizadas", str(sum(1 for e in eventos if e["tipo"] == "tara")))]
+        if por_zona:
+            peor = max(por_zona, key=por_zona.get)
+            filas.append(("Zona más comprometida",
+                          f"{nombre_sensor(peor)} ({fmt_duracion(por_zona[peor])} sobre {P_CC_MMHG:.0f} mmHg)"))
         if n:
             prom, maximos = self._por_sensor()
             idx_max = int(np.nanargmax(maximos))
-            cambios, mayor_quieto = self._cambios_posicion()
             filas += [
-                ("Presión media (todos los sensores)", f"{np.nanmean(self.m):.{dec}f} {unidad}"),
-                ("Presión máxima registrada", f"{np.nanmax(self.m):.{dec}f} {unidad} en {nombre_sensor(idx_max)}"),
+                ("Carga media (todos los sensores)", f"{np.nanmean(self.m):.{dec}f} {unidad}"),
+                ("Carga máxima registrada", f"{np.nanmax(self.m):.{dec}f} {unidad} en {nombre_sensor(idx_max)}"),
                 ("Sensor con mayor carga promedio",
                  f"{nombre_sensor(int(np.nanargmax(prom)))} ({np.nanmax(prom):.{dec}f} {unidad})"),
-                ("Cambios de posición estimados", str(cambios)),
-                ("Mayor tiempo sin cambiar de posición", fmt_duracion(mayor_quieto)),
             ]
             sin_cal = int(np.isnan(self.m[-1]).sum())
             if sin_cal:
@@ -1732,17 +2053,19 @@ class DialogoInforme(QDialog):
         if omitidas:
             filas.append(("Mediciones no incluidas",
                           f"{omitidas} en voltios, anteriores a la calibración"))
-        tabla = QLabel("<table cellspacing='4'>" + "".join(
+        tabla = QLabel("<table cellspacing='6'>" + "".join(
             f"<tr><td>{a}:</td><td><b>{b}</b></td></tr>" for a, b in filas) + "</table>")
         tabla.setTextFormat(Qt.RichText)
-        lay.addWidget(tabla)
+        tabla.setAlignment(Qt.AlignTop | Qt.AlignLeft)
 
-        if n:
-            lay.addWidget(self._graficos(), 1)
-        else:
-            vacio = QLabel("Todavía no hay mediciones guardadas para este paciente.")
-            vacio.setAlignment(Qt.AlignCenter)
-            lay.addWidget(vacio, 1)
+        tabs = QTabWidget()
+        tabs.addTab(tabla, "Resumen")
+        tabs.addTab(self._tab_posiciones(), "Historial de posiciones")
+        tabs.addTab(self._tab_zonas(), "Zonas críticas")
+        tabs.addTab(self._tab_riesgo(), "Situaciones de riesgo")
+        tabs.addTab(self._graficos() if n else self._aviso(
+            "Todavía no hay mediciones guardadas para este paciente."), "Mapas y evolución")
+        lay.addWidget(tabs, 1)
 
         botones = QHBoxLayout()
         b_csv = QPushButton("Exportar CSV")
@@ -1764,23 +2087,247 @@ class DialogoInforme(QDialog):
         maximos[hay] = np.nanmax(self.m[:, hay], axis=0)
         return prom, maximos
 
-    def _cambios_posicion(self):
-        if len(self.ts) < 2:
-            return 0, (self.ts[-1] - self.ts[0]) if len(self.ts) else 0
-        delta = np.abs(np.diff(self.m, axis=0))
-        n_validos = np.maximum((~np.isnan(delta)).sum(axis=1), 1)
-        dif = np.nansum(delta, axis=1) / n_validos
-        idx = np.where(dif >= self.fmt["cambio"])[0] + 1
-        marcas = np.concatenate(([self.ts[0]], self.ts[idx], [self.ts[-1]]))
-        return len(idx), float(np.diff(marcas).max())
+    @staticmethod
+    def _aviso(texto: str) -> QLabel:
+        lab = QLabel(texto)
+        lab.setAlignment(Qt.AlignCenter)
+        return lab
+
+    @staticmethod
+    def _llenar(tabla, filas, colores=None):
+        """Carga las filas de texto; colores = {(fila, columna): color}."""
+        tabla.setRowCount(len(filas))
+        for i, celdas in enumerate(filas):
+            for j, txt in enumerate(celdas):
+                it = QTableWidgetItem(txt)
+                if colores and (i, j) in colores:
+                    it.setForeground(QColor(colores[(i, j)]))
+                tabla.setItem(i, j, it)
+
+    # ---------- historial de posiciones y rotación ----------
+    def _tab_posiciones(self):
+        from matplotlib.figure import Figure
+        pag = QWidget()
+        lay = QVBoxLayout(pag)
+        self.c_periodo = QComboBox()
+        for texto, dias in PERIODOS_INFORME:
+            self.c_periodo.addItem(texto, dias)
+        fila = QHBoxLayout()
+        fila.addWidget(QLabel("Período:"))
+        fila.addWidget(self.c_periodo)
+        fila.addStretch()
+        lay.addLayout(fila)
+        self.l_rotacion = QLabel()
+        self.l_rotacion.setTextFormat(Qt.RichText)
+        lay.addWidget(self.l_rotacion)
+        self.fig_pos = Figure(figsize=(9, 1.5), layout="constrained")
+        self.lienzo_pos = _lienzo(self.fig_pos)
+        self.lienzo_pos.setFixedHeight(140)
+        lay.addWidget(self.lienzo_pos)
+        self.t_pos = PantallaInformes._tabla(["Posición", "Desde", "Hasta", "Duración"])
+        lay.addWidget(self.t_pos, 1)
+        self.c_periodo.currentIndexChanged.connect(self._refrescar_posiciones)
+        self.c_periodo.setCurrentIndex(1)
+        return pag
+
+    def _refrescar_posiciones(self, *_):
+        import matplotlib.dates as mdates
+        dias = self.c_periodo.currentData()
+        desde = self.fin - dias * 86400 if dias else 0.0
+        lista = [p for p in self.posiciones if p.fin > desde]
+        rotaciones = [p.fin - p.ini for p in lista if p.rotacion]
+        tiempos = {}
+        for p in lista:
+            tiempos[p.pos] = tiempos.get(p.pos, 0.0) + p.fin - max(p.ini, desde)
+        acostado = sum(t for pos, t in tiempos.items() if pos != "sin_paciente")
+        mayor = max((p.fin - p.ini for p in lista if p.pos != "sin_paciente"), default=None)
+
+        texto = ("Tiempo medio de rotación: <b style='font-size:16px'>"
+                 + (fmt_duracion(np.mean(rotaciones)) if rotaciones else "—")
+                 + f"</b> · Cambios de posición: <b>{len(rotaciones)}</b>")
+        if mayor is not None:
+            texto += f" · Mayor tiempo en una misma posición: <b>{fmt_duracion(mayor)}</b>"
+        partes = [f"{POSICIONES[pos][0].capitalize()}: <b>{fmt_duracion(tiempos[pos])}</b> "
+                  f"({100 * tiempos[pos] / acostado:.0f} %)"
+                  for pos in ("boca_arriba", "de_lado") if pos in tiempos]
+        if "sin_paciente" in tiempos:
+            veces = sum(1 for p in lista if p.pos == "sin_paciente")
+            partes.append(f"Fuera de la cama (baño, levantarse, etc.): <b>{fmt_duracion(tiempos['sin_paciente'])}</b> "
+                          f"({veces} {'vez' if veces == 1 else 'veces'}, no cuenta como rotación)")
+        self.l_rotacion.setText(texto + ("<br>" + " · ".join(partes) if partes else ""))
+
+        filas, colores = [], {}
+        for i, p in enumerate(reversed(lista)):            # la más reciente arriba
+            nombre, color = POSICIONES.get(p.pos, (p.pos, "#000000"))
+            colores[(i, 0)] = color
+            filas.append([nombre, self._hora(p.ini), self._hora(p.fin), fmt_duracion(p.fin - p.ini)])
+        if not filas:
+            filas = [["No hay posiciones registradas en este período", "", "", ""]]
+        self._llenar(self.t_pos, filas, colores)
+
+        self.fig_pos.clear()
+        ax = self.fig_pos.add_subplot()
+        for y, pos in enumerate(("sin_paciente", "de_lado", "boca_arriba")):
+            barras = []
+            for p in lista:
+                if p.pos == pos:
+                    ini = mdates.date2num(datetime.fromtimestamp(max(p.ini, desde)))
+                    barras.append((ini, mdates.date2num(datetime.fromtimestamp(p.fin)) - ini))
+            ax.broken_barh(barras, (y - 0.35, 0.7), color=POSICIONES[pos][1])
+        ax.set_yticks(range(3), ["Sin paciente", "De lado", "Boca arriba"], fontsize=8)
+        ax.set_ylim(-0.5, 2.5)
+        if lista:
+            a = mdates.date2num(datetime.fromtimestamp(max(lista[0].ini, desde)))
+            b = mdates.date2num(datetime.fromtimestamp(lista[-1].fin))
+            ax.set_xlim(a, max(b, a + 1 / 1440))
+            ax.xaxis.set_major_locator(mdates.AutoDateLocator(maxticks=8))
+            ax.xaxis.set_major_formatter(mdates.DateFormatter("%d/%m %H:%M"))
+        else:
+            ax.set_xticks([])
+        ax.tick_params(axis="x", labelsize=8)
+        ax.grid(axis="x", alpha=0.3)
+        self.lienzo_pos.draw_idle()
+
+    @staticmethod
+    def _hora(ts: float) -> str:
+        return datetime.fromtimestamp(ts).strftime("%d/%m/%Y %H:%M:%S")
+
+    # ---------- zonas críticas ----------
+    def _tab_zonas(self):
+        if not self.apoyos:
+            return self._aviso("No hay zonas críticas registradas." if self.unidad == "g" else
+                               "Las mediciones de este paciente son anteriores a la calibración "
+                               "(en voltios):\nno se pueden calcular las zonas críticas.")
+        from matplotlib.figure import Figure
+        pag = QWidget()
+        lay = QVBoxLayout(pag)
+        self.c_agrupar = QComboBox()
+        self.c_agrupar.addItems(["Por día", "Por semana"])
+        self.c_fecha = QComboBox()
+        self.c_fecha.setMinimumWidth(260)
+        fila = QHBoxLayout()
+        fila.addWidget(self.c_agrupar)
+        fila.addWidget(self.c_fecha)
+        fila.addStretch()
+        lay.addLayout(fila)
+        ayuda = QLabel(f"Sensores que superaron {P_CC_MMHG:.0f} mmHg (cierre capilar). "
+                       f"Alerta: {FRACCION_PREALARMA * T_ALARMA_MIN:g} min seguidos o más. "
+                       f"Crítico: {T_ALARMA_MIN:g} min o más. "
+                       "Cada apoyo se cuenta en el día en que empezó.")
+        ayuda.setObjectName("ayuda")
+        ayuda.setWordWrap(True)
+        lay.addWidget(ayuda)
+        self.t_zonas = PantallaInformes._tabla(["Zona", "Veces", "Promedio", "Mayor tiempo",
+                                                "Tiempo total", "Presión máxima", "Estado"])
+        self.fig_zonas = Figure(figsize=(3, 5), layout="constrained")
+        self.lienzo_zonas = _lienzo(self.fig_zonas)
+        self.lienzo_zonas.setFixedWidth(270)
+        cuerpo = QHBoxLayout()
+        cuerpo.addWidget(self.t_zonas, 1)
+        cuerpo.addWidget(self.lienzo_zonas)
+        lay.addLayout(cuerpo, 1)
+        self.c_agrupar.currentIndexChanged.connect(self._cargar_fechas)
+        self.c_fecha.currentIndexChanged.connect(self._refrescar_zonas)
+        self._cargar_fechas()
+        return pag
+
+    def _inicio_periodo(self, ts: float) -> datetime:
+        return inicio_de_semana(ts) if self.c_agrupar.currentIndex() else inicio_del_dia(ts)
+
+    def _cargar_fechas(self, *_):
+        semana = self.c_agrupar.currentIndex() == 1
+        self.c_fecha.blockSignals(True)
+        self.c_fecha.clear()
+        for d in sorted({self._inicio_periodo(a.ini) for a in self.apoyos}, reverse=True):
+            texto = d.strftime("%d/%m/%Y")
+            if semana:
+                texto = f"Semana del {texto} al {(d + timedelta(days=6)).strftime('%d/%m/%Y')}"
+            self.c_fecha.addItem(texto, d)
+        self.c_fecha.blockSignals(False)
+        self._refrescar_zonas()
+
+    def _refrescar_zonas(self, *_):
+        from matplotlib.colors import LinearSegmentedColormap
+        elegido = self.c_fecha.currentData()
+        por_sensor = {}
+        for a in self.apoyos:
+            if self._inicio_periodo(a.ini) == elegido:
+                por_sensor.setdefault(a.sensor, []).append(a)
+        total = np.full(N_SENSORES, np.nan)
+        for s, lista in por_sensor.items():
+            total[s] = sum(a.fin - a.ini for a in lista)
+
+        filas, colores = [], {}
+        for i, s in enumerate(sorted(por_sensor, key=lambda s: -total[s])):
+            lista = por_sensor[s]
+            mayor = max(a.fin - a.ini for a in lista)
+            if mayor >= T_ALARMA_MIN * 60:
+                estado, colores[(i, 6)] = "Crítico", "#C00000"
+            elif mayor >= FRACCION_PREALARMA * T_ALARMA_MIN * 60:
+                estado, colores[(i, 6)] = "Alerta", "#B8860B"
+            else:
+                estado = "Normal"
+            filas.append([nombre_sensor(s), str(len(lista)), fmt_duracion(total[s] / len(lista)),
+                          fmt_duracion(mayor), fmt_duracion(total[s]),
+                          f"{max(a.p_max for a in lista):.0f} mmHg", estado])
+        self._llenar(self.t_zonas, filas, colores)
+
+        self.fig_zonas.clear()
+        ax = self.fig_zonas.add_subplot()
+        mat = matriz_pantalla(total / 60)
+        cmap = LinearSegmentedColormap.from_list("riesgo", ["#FFF3E0", "#FF9800", "#E00000"])
+        im = ax.imshow(mat, cmap=cmap, vmin=0)
+        for (r, c), v in np.ndenumerate(mat):
+            if not np.isnan(v):
+                ax.text(c, r, f"{v:.0f}" if v >= 1 else "<1", ha="center", va="center", fontsize=7)
+        for b in range(1, N_BLOQUES):
+            ax.axhline(b * FILAS_BLOQUE - 0.5, color="#333333", lw=1.2)
+        ax.set_xticks(range(N_COLS), [f"C{c}" for c in range(N_COLS)], fontsize=7)
+        ax.set_yticks(range(N_FILAS_MAPA), [f"F{f}" for f in range(N_FILAS_MAPA)], fontsize=7)
+        ax.set_title("Tiempo total por zona (min)", fontsize=10)
+        self.fig_zonas.colorbar(im, ax=ax, location="bottom", fraction=0.05)
+        self.lienzo_zonas.draw_idle()
+
+    # ---------- situaciones de riesgo ----------
+    def _tab_riesgo(self):
+        filas, colores = [], {}
+        for e in reversed(self.eventos):                   # la más reciente arriba
+            if e["tipo"] not in ("prealarma", "alarma_inicio"):
+                continue
+            # detalle: "<zona> · máximo <p> mmHg · <tiempo>" (ver Region.texto)
+            campos = ((e["detalle"] or "").split(" · ") + ["", "", ""])[:3]
+            es_alarma = e["tipo"] == "alarma_inicio"
+            duracion = "—"
+            if es_alarma:
+                a = self.alarmas[e["id"]]
+                duracion = fmt_duracion(a.fin - a.ini)
+                if a.cortada:
+                    duracion += " (se cortó el monitoreo)"
+                colores[(len(filas), 1)] = "#C00000"
+            else:
+                colores[(len(filas), 1)] = "#B8860B"
+            filas.append([self._hora(e["ts"]), "Alarma" if es_alarma else "Prealarma", campos[0],
+                          campos[1].replace("máximo ", ""), campos[2], duracion])
+        if not filas:
+            return self._aviso("No se registraron situaciones de riesgo.")
+        pag = QWidget()
+        lay = QVBoxLayout(pag)
+        ayuda = QLabel("\"Hasta el alivio\" es el tiempo desde que sonó la alarma hasta que dejó de haber "
+                       "zonas en alarma en la cama: sirve para evaluar la respuesta del personal.")
+        ayuda.setObjectName("ayuda")
+        ayuda.setWordWrap(True)
+        lay.addWidget(ayuda)
+        t = PantallaInformes._tabla(["Fecha y hora", "Tipo", "Zona", "Presión máxima",
+                                     "Tiempo bajo presión", "Hasta el alivio"])
+        t.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        t.horizontalHeader().setStretchLastSection(True)
+        self._llenar(t, filas, colores)
+        lay.addWidget(t, 1)
+        return pag
 
     def _graficos(self):
         from matplotlib.colors import LinearSegmentedColormap
         from matplotlib.figure import Figure
-        try:
-            from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as Lienzo
-        except ImportError:
-            from matplotlib.backends.backend_qt5agg import FigureCanvasQTAgg as Lienzo
         import matplotlib.dates as mdates
 
         u = self.fmt
@@ -1814,7 +2361,7 @@ class DialogoInforme(QDialog):
         ax.tick_params(axis="x", labelrotation=30, labelsize=8)
         ax.grid(alpha=0.3)
         ax.legend(fontsize=8, loc="upper right")
-        return Lienzo(fig)
+        return _lienzo(fig)
 
     def _exportar_csv(self):
         sugerido = os.path.join(os.path.expanduser("~"),
@@ -1878,16 +2425,21 @@ class PantallaPrincipal(QWidget):
 
     def refrescar(self):
         v = self.v
-        conectadas = alarmas = 0
+        conectadas = alarmas = prealarmas = sin_vigilar = 0
         for nombre, item in self.plano.camas.items():
             est = v.estado(nombre)
             pac = v.pacientes.get(nombre)
             texto_pac = f"{pac['nombre']} {pac['apellido']}" if pac else None
             patologia = pac["patologia"] if pac else None
-            item.set_estado(texto_pac, patologia, est.conectada(), est.alarma, v.parpadeo)
+            item.set_estado(texto_pac, patologia, est.conectada(), est.alarma, est.prealarma,
+                            v.parpadeo)
             conectadas += est.conectada()
             alarmas += est.alarma
+            prealarmas += est.prealarma and not est.alarma
+            sin_vigilar += pac is not None and not est.vigilada()
         total = len(self.plano.camas)
+        color_pre = "#E65100" if prealarmas else "#2E7D32"
+        color_vig = "#C00000" if sin_vigilar else "#2E7D32"
         color_al = "#C00000" if alarmas else "#2E7D32"
         self.resumen.setText(
             f"<table cellspacing='3'>"
@@ -1895,6 +2447,8 @@ class PantallaPrincipal(QWidget):
             f"<tr><td>Ocupadas:</td><td><b>{len(v.pacientes)}</b></td></tr>"
             f"<tr><td>Placas conectadas:</td><td><b>{conectadas}</b></td></tr>"
             f"<tr><td>Alarmas:</td><td><b style='color:{color_al}'>{alarmas}</b></td></tr>"
+            f"<tr><td>Prealarmas:</td><td><b style='color:{color_pre}'>{prealarmas}</b></td></tr>"
+            f"<tr><td>Pacientes sin vigilar:</td><td><b style='color:{color_vig}'>{sin_vigilar}</b></td></tr>"
             f"</table><br><small>Hacé clic en una cama para abrirla.<br>"
             f"● verde = placa enviando datos</small>")
 
@@ -2072,11 +2626,27 @@ class PantallaCama(QWidget):
         izq.addWidget(b_volver)
 
         der = QVBoxLayout()
+        self.posicion = QLabel()
+        self.posicion.setTextFormat(Qt.RichText)
+        der.addWidget(self.posicion)
         self.mapa = MapaPresion()
         marco = QFrame()
         marco.setFrameShape(QFrame.StyledPanel)
         QVBoxLayout(marco).addWidget(self.mapa)
-        der.addWidget(marco, 1)
+        self.mapa_alg = MapaAlgoritmo()
+        marco_alg = QFrame()
+        marco_alg.setFrameShape(QFrame.StyledPanel)
+        l_alg = QVBoxLayout(marco_alg)
+        self.resumen_alg = QLabel()
+        self.resumen_alg.setTextFormat(Qt.RichText)
+        l_alg.addWidget(self.resumen_alg)
+        l_alg.addWidget(self.mapa_alg, 1)
+        self.vistas = QTabWidget()
+        self.vistas.addTab(marco, "Peso (g)")
+        self.vistas.addTab(marco_alg, "Algoritmo de riesgo (mmHg)")
+        der.addWidget(self.vistas, 1)
+        self.barra_tiempo = BarraTiempo()
+        der.addWidget(self.barra_tiempo)
         self.estado_placa = QLabel()
         der.addWidget(self.estado_placa)
 
@@ -2118,6 +2688,9 @@ class PantallaCama(QWidget):
                               texto_estado=f"SIN DATOS hace {time.time() - est.t_ultimo:.0f} s")
         else:
             self.mapa.mostrar(est.valores, est.t_presion if pac else None)
+        self._refrescar_algoritmo(est, pac)
+        self._refrescar_posicion(est)
+        self.barra_tiempo.mostrar(est.tiempo_riesgo() if pac else None, est.alarma)
 
         if est.tarando:
             self.estado_placa.setText("<b style='color:#B8860B'>Tarando... no apoyar peso sobre la cama</b>")
@@ -2132,19 +2705,68 @@ class PantallaCama(QWidget):
 
         if pac:
             sin_cal = int(np.isnan(est.valores).sum()) if est.valores is not None else 0
-            aviso = (f"<br><b style='color:#C00000'>{sin_cal} sensores sin calibrar: no se vigilan."
-                     f"</b>" if sin_cal else "")
-            t_max = float(est.t_presion.max()) if est.valores is not None else 0.0
-            if est.alarma:
-                sensor = nombre_sensor(int(np.argmax(est.t_presion)))
-                self.riesgo.setText(f"<div style='background:#FFC9C9;padding:6px'>"
-                                    f"<b style='color:#C00000'>¡ALARMA!</b> Presión sostenida "
-                                    f"{fmt_duracion(t_max)} en {sensor}.<br>Cambiar de posición "
-                                    f"al paciente.</div>{aviso}")
-            else:
-                self.riesgo.setText(f"Mayor tiempo bajo presión: <b>{fmt_duracion(t_max)}</b>"
-                                    f"<br><small>(alarma a los {T_ALARMA_MIN:g} min sobre "
-                                    f"{UMBRAL_PRESION_G:g} g)</small>{aviso}")
+            aviso = (f"<div><b style='color:#C00000'>{sin_cal} sensores sin calibrar: no se vigilan."
+                     f"</b></div>" if sin_cal else "")
+            if not est.vigilada():
+                aviso = ("<div style='background:#FFC9C9'><b style='color:#C00000'>SIN VIGILANCIA:</b> "
+                         "la placa no manda el resultado del algoritmo.</div>") + aviso
+            partes = []
+            for r in est.regiones:
+                if r.alarma:
+                    partes.append(f"<div style='background:#FFC9C9'><b style='color:#C00000'>¡ALARMA!</b> "
+                                  f"{r.texto()}.<br>Cambiar de posición al paciente.</div>")
+                elif r.prealarma:
+                    partes.append(f"<div style='background:#FFD9A0'><b style='color:#E65100'>Prealarma:</b> "
+                                  f"{r.texto()}</div>")
+            if not partes:
+                partes.append(f"Mayor tiempo bajo presión: <b>{fmt_duracion(float(est.t_presion.max()))}</b>")
+            self.riesgo.setText(
+                aviso + "".join(partes) +
+                f"<p><small>Prealarma a los {fmt_duracion(FRACCION_PREALARMA * T_ALARMA_MIN * 60)} y alarma a "
+                f"los {fmt_duracion(T_ALARMA_MIN * 60)} desde {P_CC_MMHG:g} mmHg. Se reinicia con "
+                f"{fmt_duracion(T_ALIVIO_MIN * 60)} seguidos bajo {P_ALIVIO_MMHG:g} mmHg.</small></p>")
+
+    def _refrescar_posicion(self, est):
+        """Posición que detecta la placa y los tres chequeos de su última lectura."""
+        detalle = ""
+        if est.posicion is None or time.time() - est.t_posicion > T_SIN_ALGORITMO:
+            texto, color = "SIN DATOS", "#999999"
+        else:
+            informada, lectura, *chequeos = est.posicion
+            texto, color = POSICIONES[informada]
+            if lectura != informada:
+                detalle = f" · última lectura: {POSICIONES[lectura][0].lower()} (sin confirmar)"
+            if lectura in ("boca_arriba", "de_lado"):
+                detalle += " · " + " · ".join(
+                    f"{nombre} {'sí' if c == '1' else 'no'}" for nombre, c in
+                    zip(("dos picos:", "más ancha que alta:", "peso parejo:"), chequeos))
+        self.posicion.setText(f"Posición: <b style='color:{color}; font-size:17px'>{texto}</b>"
+                              f"<small style='color:#666'>{detalle}</small>")
+
+    def _refrescar_algoritmo(self, est, pac):
+        """Pestaña con el resultado del algoritmo que corre en la placa."""
+        if est.presion is None:
+            self.resumen_alg.clear()
+            self.mapa_alg.mostrar_resultado(
+                None, None, "SIN RESULTADO DEL ALGORITMO\n\n" + (
+                    "La placa manda el primero a los 10 s" if est.conectada()
+                    else f"Esperando datos de la placa '{self.cama}'"))
+            return
+        hace = time.time() - est.t_algoritmo
+        vencido = hace > T_SIN_ALGORITMO
+        self.mapa_alg.mostrar_resultado(est.presion, est.nivel, vencido=vencido,
+                                        t_presion=est.t_presion if pac else None,
+                                        texto_estado=f"SIN RESULTADO hace {hace:.0f} s")
+        if vencido or np.isnan(est.presion).all():
+            self.resumen_alg.clear()
+            return
+        n_riesgo = int((est.nivel >= 2).sum())
+        i = int(np.nanargmax(est.presion))
+        color = "#C00000" if n_riesgo else "#2E7D32"
+        self.resumen_alg.setText(
+            f"<b style='color:{color}'>{n_riesgo} sensores sobre el cierre capilar "
+            f"({P_CC_MMHG:g} mmHg)</b> · máximo {est.presion[i]:.0f} mmHg en "
+            f"{nombre_sensor(i)} · actualizado hace {hace:.0f} s")
 
     def ingresar_paciente(self):
         dlg = DialogoPaciente(self.cama, self)
@@ -2328,11 +2950,10 @@ QGroupBox::title { subcontrol-origin: margin; left: 8px; padding: 0 4px; }
 
 
 class VentanaPrincipal(QMainWindow):
-    def __init__(self, bd: BaseDatos, cliente: ClienteMQTT, msj_broker: str, simulador=None):
+    def __init__(self, bd: BaseDatos, cliente: ClienteMQTT, msj_broker: str):
         super().__init__()
         self.bd = bd
         self.mqtt = cliente
-        self.simulador = simulador
         self.estados = {}
         self.pacientes = bd.pacientes_activos()
         self.nombres_camas = set()
@@ -2358,6 +2979,8 @@ class VentanaPrincipal(QMainWindow):
         self._mostrar_conexion(False)
 
         cliente.datos.connect(self.on_datos)
+        cliente.algoritmo.connect(self.on_algoritmo)
+        cliente.posicion.connect(self.on_posicion)
         cliente.tara_terminada.connect(self.on_tara_terminada)
         cliente.conexion.connect(self._mostrar_conexion)
         cliente.aviso.connect(lambda t: self.statusBar().showMessage(t, 5000))
@@ -2395,8 +3018,6 @@ class VentanaPrincipal(QMainWindow):
     def plano_actualizado(self):
         self.nombres_camas = {c[0] for c in self.bd.camas()}
         self.desconocidas -= self.nombres_camas
-        if self.simulador:
-            self.simulador.set_camas(sorted(self.nombres_camas))
 
     def pacientes_actualizados(self):
         self.pacientes = self.bd.pacientes_activos()
@@ -2419,29 +3040,78 @@ class VentanaPrincipal(QMainWindow):
             return
         ahora = time.time()
         est = self.estado(cama)
-        dt = min(ahora - est.t_ultimo, 10.0) if est.t_ultimo else 0.0
         est.valores, est.t_ultimo = valores, ahora
         est.n_tramas += 1
 
         # durante la calibración lo que se mide son los pesos de referencia, no el paciente
         pac = None if est.calibrando else self.pacientes.get(cama)
         if pac is not None:
-            alarma = est.actualizar_riesgo(valores, dt)
-            if alarma != est.alarma:
-                est.alarma = alarma
-                sensor = nombre_sensor(int(np.argmax(est.t_presion)))
-                self.bd.registrar_evento(pac["id"], cama, "alarma_inicio" if alarma else "alarma_fin",
-                                         sensor)
-                if alarma:
-                    QApplication.beep()
-                    self.statusBar().showMessage(
-                        f"ALARMA en {cama}: presión sostenida en {sensor}", 30000)
-            if ahora - est.t_guardado >= INTERVALO_GUARDADO_S and not est.tarando \
+            if ahora - est.t_guardado >= INTERVALO_GUARDADO_S - T_ENVIO_S / 2 and not est.tarando \
                     and not np.isnan(valores).all():
                 self.bd.guardar_medicion(pac["id"], ahora, valores)
                 est.t_guardado = ahora
         if self.pilas.currentWidget() is self.p_cama and self.p_cama.cama == cama:
             self.p_cama.refrescar()
+
+    def on_algoritmo(self, cama: str, tipo: str, vector):
+        """La placa manda la presión y enseguida el nivel: se muestran cuando están los dos."""
+        if cama not in self.nombres_camas:
+            return
+        est = self.estado(cama)
+        if tipo == SUFIJO_PRESION:
+            est.presion_nueva = vector
+            return
+        if est.presion_nueva is None:
+            return
+        ahora = time.time()
+        anterior, dt = est.presion, (ahora - est.t_algoritmo if est.t_algoritmo else 0.0)
+        est.presion, est.nivel, est.t_algoritmo = est.presion_nueva, vector, ahora
+        est.presion_nueva = None
+        # durante la calibración lo que se mide son los pesos de referencia, no el paciente
+        pac = None if est.calibrando else self.pacientes.get(cama)
+        if pac is None:
+            est.con_paciente = False
+        else:
+            self._vigilar(cama, est, pac, anterior, dt)
+        if self.pilas.currentWidget() is self.p_cama and self.p_cama.cama == cama:
+            self.p_cama.refrescar()
+
+    def on_posicion(self, cama: str, campos):
+        if cama not in self.nombres_camas:
+            return
+        est = self.estado(cama)
+        est.posicion, est.t_posicion = campos, time.time()
+        informada = campos[0]
+        pac = None if est.calibrando else self.pacientes.get(cama)
+        if pac is not None and informada not in ("indefinida", est.posicion_registrada):
+            self.bd.registrar_evento(pac["id"], cama, "posicion", informada)
+            est.posicion_registrada = informada
+        if self.pilas.currentWidget() is self.p_cama and self.p_cama.cama == cama:
+            self.p_cama.refrescar()
+
+    def _vigilar(self, cama: str, est: EstadoCama, pac, anterior, dt: float):
+        """E6 a E8: tiempos, alarmas y cambios de posición con el resultado que acaba de llegar."""
+        seguido = dt <= T_SIN_ALGORITMO          # sin cortes desde el resultado anterior
+        if est.con_paciente and seguido:
+            dif = np.abs(est.presion - anterior)
+            if not np.isnan(dif).all() and np.nanmean(dif) >= CAMBIO_POSICION_MMHG:
+                self.bd.registrar_evento(pac["id"], cama, "cambio_posicion",
+                                         f"cambio medio {np.nanmean(dif):.0f} mmHg")
+        est.con_paciente = True
+
+        estaba = est.alarma
+        # si se cortó la comunicación, del corte solo se cuentan T_SIN_ALGORITMO segundos
+        alarmas, prealarmas = est.actualizar_riesgo(min(dt, T_SIN_ALGORITMO))
+        for r in prealarmas:
+            self.bd.registrar_evento(pac["id"], cama, "prealarma", r.texto())
+            self.statusBar().showMessage(f"Prealarma en {cama}: {r.donde()}", 30000)
+        for r in alarmas:
+            self.bd.registrar_evento(pac["id"], cama, "alarma_inicio", r.texto())
+            self.statusBar().showMessage(f"ALARMA en {cama}: {r.donde()}", 30000)
+        if estaba and not est.alarma:
+            self.bd.registrar_evento(pac["id"], cama, "alarma_fin")
+        if alarmas or prealarmas:
+            QApplication.beep()
 
     def on_tara_terminada(self, cama: str):
         est = self.estado(cama)
@@ -2476,7 +3146,6 @@ def main():
         if i + 1 < len(sys.argv):
             h, _, p = sys.argv[i + 1].partition(":")
             host, puerto = h, int(p or BROKER_PORT)
-    simular = "--simular" in sys.argv
 
     QApplication.setAttribute(Qt.AA_EnableHighDpiScaling, True)
     app = QApplication(sys.argv)
@@ -2489,12 +3158,8 @@ def main():
     proc_broker, msj_broker = preparar_broker(host, puerto)
 
     cliente = ClienteMQTT(host, puerto)
-    simulador = SimuladorPlacas(host, puerto) if simular else None
-    ventana = VentanaPrincipal(bd, cliente, msj_broker, simulador)
+    ventana = VentanaPrincipal(bd, cliente, msj_broker)
     cliente.iniciar()
-    if simulador:
-        simulador.start()
-        ventana.setWindowTitle(APP_NOMBRE + "  [SIMULACIÓN]")
     ventana.show()
     try:
         codigo = app.exec_()

@@ -35,10 +35,39 @@ static bool hay_dos_picos(float z[][POS_COLS], int filas, float maximo) {
     return false;
 }
 
+presencia_t presencia_detectar(const float mapa[POS_SENSORES]) {
+    float suma = 0.0f, maximo = 0.0f;
+    int sin_calibrar = 0;
+    for (int i = 0; i < POS_SENSORES; i++) {
+        if (mapa[i] < 0.0f) {
+            sin_calibrar++;
+            continue;
+        }
+        suma += mapa[i];
+        maximo = fmaxf(maximo, mapa[i]);
+    }
+    if (maximo >= POS_MAX_VACIO) {
+        return PRES_SI;
+    }
+    if (sin_calibrar > POS_MAX_SIN_CALIBRAR) {
+        return PRES_DESCONOCIDA;
+    }
+    return (suma < POS_UMBRAL_VACIO || maximo <= POS_RUIDO_CELDA) ? PRES_NO : PRES_SI;
+}
+
+presencia_t presencia_confirmar(pres_estado_t *e, presencia_t nueva) {
+    if (nueva != PRES_NO) {
+        e->vacias = 0;
+        e->informada = nueva;
+    } else if (e->vacias < POS_LECTURAS_CONFIRMAR && ++e->vacias == POS_LECTURAS_CONFIRMAR) {
+        e->informada = PRES_NO;
+    }
+    return e->informada;
+}
+
 pos_lectura_t posicion_detectar(const float mapa[POS_SENSORES]) {
     pos_lectura_t r = { .posicion = POS_INDEFINIDA };
     float m[POS_FILAS][POS_COLS];
-    float suma = 0.0f;
     int sin_calibrar = 0;
     int primera = POS_FILAS;            // primera fila con carga
 
@@ -50,7 +79,6 @@ pos_lectura_t posicion_detectar(const float mapa[POS_SENSORES]) {
                 p = 0.0f;
             }
             m[f][c] = p;
-            suma += p;
             if (p > POS_RUIDO_CELDA && f < primera) {
                 primera = f;
             }
@@ -61,7 +89,7 @@ pos_lectura_t posicion_detectar(const float mapa[POS_SENSORES]) {
     }
 
     // Paso 1: cama vacía
-    if (suma < POS_UMBRAL_VACIO || primera == POS_FILAS) {
+    if (presencia_detectar(mapa) == PRES_NO) {
         r.posicion = POS_SIN_PACIENTE;
         return r;
     }
@@ -172,11 +200,29 @@ int posicion_probar(void) {
     fallas += verificar(posicion_detectar(m).posicion == POS_BOCA_ARRIBA, "mitad de presión");
 
     memset(m, 0, sizeof(m));
-    fallas += verificar(posicion_detectar(m).posicion == POS_SIN_PACIENTE, "cama vacía");
+    fallas += verificar(posicion_detectar(m).posicion == POS_SIN_PACIENTE &&
+                        presencia_detectar(m) == PRES_NO, "cama vacía");
+    m[5] = POS_MAX_VACIO;           // un solo sensor cargado: no está vacía
+    fallas += verificar(presencia_detectar(m) == PRES_SI, "un sensor cargado");
+    m[5] = 12.0f;                   // una pesa de 100 g no es un paciente
+    fallas += verificar(presencia_detectar(m) == PRES_NO, "objeto liviano");
+    fallas += verificar(presencia_detectar(boca_arriba) == PRES_SI &&
+                        presencia_detectar(de_lado) == PRES_SI, "con paciente");
     for (int i = 0; i < POS_SENSORES; i++) {
         m[i] = -1.0f;
     }
-    fallas += verificar(posicion_detectar(m).posicion == POS_INDEFINIDA, "sin calibrar");
+    fallas += verificar(posicion_detectar(m).posicion == POS_INDEFINIDA &&
+                        presencia_detectar(m) == PRES_DESCONOCIDA, "sin calibrar");
+
+    pres_estado_t pe = {0};
+    fallas += verificar(presencia_confirmar(&pe, PRES_NO) == PRES_DESCONOCIDA &&
+                        presencia_confirmar(&pe, PRES_NO) == PRES_NO &&
+                        presencia_confirmar(&pe, PRES_SI) == PRES_SI &&
+                        presencia_confirmar(&pe, PRES_NO) == PRES_SI &&
+                        presencia_confirmar(&pe, PRES_SI) == PRES_SI &&
+                        presencia_confirmar(&pe, PRES_NO) == PRES_SI &&
+                        presencia_confirmar(&pe, PRES_NO) == PRES_NO &&
+                        presencia_confirmar(&pe, PRES_NO) == PRES_NO, "confirmación de presencia");
 
     // Confirmación: una sola lectura distinta no cambia el estado
     pos_estado_t e = {0};

@@ -50,5 +50,12 @@ typedef struct {
 void algoritmo_ventana(const alg_cuadro_t *cuadros, int n,
                        const float sigma[ALG_SENSORES], alg_resultado_t *r);
 
+// Lo mismo en dos partes, para no aplicar los umbrales con la cama vacía:
+// E1 a E3 (mapa y piso_alto), que siempre hace falta para saber si hay paciente...
+void algoritmo_presion(const alg_cuadro_t *cuadros, int n,
+                       const float sigma[ALG_SENSORES], alg_resultado_t *r);
+// ...y E4 y E5 (presion y nivel) a partir de r->mapa.
+void algoritmo_umbrales(alg_resultado_t *r);
+
 // Pruebas. Devuelve la cantidad de fallas.
 int algoritmo_probar(void);

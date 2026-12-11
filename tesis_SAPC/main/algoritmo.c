@@ -54,7 +54,7 @@ static void filtrar_vecindad(float p[ALG_SENSORES]) {
     }
 }
 
-void algoritmo_ventana(const alg_cuadro_t *cuadros, int n,
+void algoritmo_presion(const alg_cuadro_t *cuadros, int n,
                        const float sigma[ALG_SENSORES], alg_resultado_t *r) {
     for (int i = 0; i < ALG_SENSORES; i++) {
         float x[ALG_MAX_CUADROS], g[ALG_MAX_CUADROS];
@@ -68,7 +68,7 @@ void algoritmo_ventana(const alg_cuadro_t *cuadros, int n,
         }
         r->piso_alto[i] = false;
         if (n_val == 0) {
-            r->presion[i] = ALG_SIN_CALIBRAR;
+            r->mapa[i] = ALG_SIN_CALIBRAR;
             continue;
         }
 
@@ -84,15 +84,23 @@ void algoritmo_ventana(const alg_cuadro_t *cuadros, int n,
                 p = 0.0f;
             }
         }
-        r->presion[i] = p;
+        r->mapa[i] = p;
     }
+}
 
-    memcpy(r->mapa, r->presion, sizeof(r->mapa));
+void algoritmo_umbrales(alg_resultado_t *r) {
+    memcpy(r->presion, r->mapa, sizeof(r->presion));
     filtrar_vecindad(r->presion);
 
     for (int i = 0; i < ALG_SENSORES; i++) {        // E5
         r->nivel[i] = clasificar(r->presion[i]);
     }
+}
+
+void algoritmo_ventana(const alg_cuadro_t *cuadros, int n,
+                       const float sigma[ALG_SENSORES], alg_resultado_t *r) {
+    algoritmo_presion(cuadros, n, sigma, r);
+    algoritmo_umbrales(r);
 }
 
 //====================================================================

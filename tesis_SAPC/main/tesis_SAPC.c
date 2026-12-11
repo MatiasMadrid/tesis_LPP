@@ -52,6 +52,10 @@ static const char *TAG = "tesis";
 //                           informada (confirmada) y lectura (este mapa):
 //                           boca_arriba | de_lado | sin_paciente | indefinida
 //                           los otros tres: chequeos de este mapa (0 o 1)
+//     <cama>/paciente       ESP32 -> PC : cada 10 s, si hay un paciente en la cama:
+//                           SI | NO. Con NO no se aplican los umbrales y no se
+//                           mandan vector_presion ni vector_nivel. No se manda
+//                           si no se sabe (calibrando o sin calibrar)
 //     <cama>/offset         PC -> ESP32 : "true" = leer offset (tarar)
 //                           ESP32 -> PC : "false" = terminó la lectura
 //     <cama>/calibrar       PC -> ESP32 : órdenes de calibración
@@ -62,6 +66,7 @@ static const char *TAG = "tesis";
 #define SUFIJO_PRESION "/vector_presion"
 #define SUFIJO_NIVEL   "/vector_nivel"
 #define SUFIJO_POSICION "/posicion"
+#define SUFIJO_PACIENTE "/paciente"
 #define SUFIJO_OFFSET  "/offset"
 #define SUFIJO_CAL     "/calibrar"
 #define SUFIJO_CAL_RESP "/calibracion"
@@ -73,6 +78,7 @@ static char topic_medido[LARGO_TOPICO];
 static char topic_presion[LARGO_TOPICO];
 static char topic_nivel[LARGO_TOPICO];
 static char topic_posicion[LARGO_TOPICO];
+static char topic_paciente[LARGO_TOPICO];
 static char topic_offset[LARGO_TOPICO];
 static char topic_cal[LARGO_TOPICO];
 static char topic_cal_resp[LARGO_TOPICO];
@@ -164,6 +170,9 @@ static QueueHandle_t cola_riesgo = NULL;
 // (float[NUM_SENSORES], mmHg) y la posición detectada.
 static QueueHandle_t cola_mapa = NULL;
 static QueueHandle_t cola_posicion = NULL;
+
+// También de 1 elemento: si hay paciente (presencia_t), de Task_Algoritmo a Task_MQTT
+static QueueHandle_t cola_presencia = NULL;
 
 typedef struct {
     posicion_t informada;       // la confirmada
@@ -362,6 +371,7 @@ static void mqtt_app_start(void) {
     snprintf(topic_presion, sizeof(topic_presion), "%s" SUFIJO_PRESION, nombre_cama);
     snprintf(topic_nivel, sizeof(topic_nivel), "%s" SUFIJO_NIVEL, nombre_cama);
     snprintf(topic_posicion, sizeof(topic_posicion), "%s" SUFIJO_POSICION, nombre_cama);
+    snprintf(topic_paciente, sizeof(topic_paciente), "%s" SUFIJO_PACIENTE, nombre_cama);
     snprintf(topic_cal, sizeof(topic_cal), "%s" SUFIJO_CAL, nombre_cama);
     snprintf(topic_cal_resp, sizeof(topic_cal_resp), "%s" SUFIJO_CAL_RESP, nombre_cama);
     ESP_LOGI(TAG, "Cama: \"%s\"  Tópicos: '%s' y '%s'", nombre_cama, topic_datos, topic_offset);
@@ -769,12 +779,14 @@ void Task_Procesamiento(void *pvParameters) {
 
 // Algoritmo de detección de riesgo, etapas E1 a E5 (la matemática está en
 // algoritmo.c). Junta los vectores de Procesamiento durante 10 s, calcula la
-// presión y el nivel de cada sensor y los deja para Task_MQTT.
+// presión y el nivel de cada sensor y los deja para Task_MQTT. Sin paciente en
+// la cama solo calcula la presión, que es lo que dice si hay alguien o no.
 void Task_Algoritmo(void *pvParameters) {
     ESP_LOGI(TAG, "Tarea de Algoritmo iniciada.");
     static alg_cuadro_t cuadros[ALG_MAX_CUADROS];       // 10 kB: no entran en la pila
     static alg_resultado_t resultado;
     static riesgo_t riesgo;
+    pres_estado_t estado_presencia = {0};
     TickType_t tick_riesgo = 0;         // resultado anterior (0 = todavía ninguno)
     float sigma[NUM_SENSORES];
     const TickType_t ventana = pdMS_TO_TICKS(ALG_VENTANA_MS);
@@ -809,16 +821,35 @@ void Task_Algoritmo(void *pvParameters) {
             continue;
         }
 
-        algoritmo_ventana(cuadros, n, sigma, &resultado);
-        xQueueOverwrite(cola_riesgo, &resultado);
+        algoritmo_presion(cuadros, n, sigma, &resultado);
         xQueueOverwrite(cola_mapa, resultado.mapa);
+
+        bool calibrando = cal_en_curso();   // se miden las pesas, no al paciente
+        presencia_t presencia = presencia_confirmar(&estado_presencia,
+            calibrando ? PRES_DESCONOCIDA : presencia_detectar(resultado.mapa));
+        if (presencia == PRES_DESCONOCIDA) {
+            xQueueReset(cola_presencia);
+        } else {
+            xQueueOverwrite(cola_presencia, &presencia);
+        }
+
+        if (presencia == PRES_NO) {
+            // Cama vacía: sin umbrales. Con presión 0 los tiempos acumulados se
+            // reinician recién tras RIESGO_T_ALIVIO_S, como cualquier alivio.
+            memset(resultado.presion, 0, sizeof(resultado.presion));
+            memset(resultado.nivel, 0, sizeof(resultado.nivel));
+            xQueueReset(cola_riesgo);
+        } else {
+            algoritmo_umbrales(&resultado);
+            xQueueOverwrite(cola_riesgo, &resultado);
+        }
 
         // Tiempo bajo presión, para la barra LED. Si faltaron resultados, del
         // corte solo se cuentan RIESGO_DT_MAX_S segundos (igual que la PC).
         TickType_t ahora = xTaskGetTickCount();
         float dt = (tick_riesgo == 0) ? 0.0f : (ahora - tick_riesgo) / (float)configTICK_RATE_HZ;
         tick_riesgo = ahora;
-        if (!cal_en_curso()) {      // calibrando se miden las pesas, no al paciente
+        if (!calibrando) {
             riesgo_actualizar(&riesgo, resultado.presion, fminf(dt, RIESGO_DT_MAX_S));
             barra_encendidos = riesgo_leds(&riesgo, LED_BARRA_N);
             barra_nivel = riesgo.nivel;
@@ -832,7 +863,11 @@ void Task_Algoritmo(void *pvParameters) {
                          i / NUM_COLS, i % NUM_COLS);
             }
         }
-        ESP_LOGI(TAG, "Algoritmo: %d vectores, %d sensores sobre el cierre capilar", n, en_riesgo);
+        if (presencia == PRES_NO) {
+            ESP_LOGI(TAG, "Algoritmo: sin paciente, en pausa");
+        } else {
+            ESP_LOGI(TAG, "Algoritmo: %d vectores, %d sensores sobre el cierre capilar", n, en_riesgo);
+        }
     }
 }
 
@@ -962,6 +997,11 @@ void Task_MQTT(void *pvParameters) {
             if (xQueueReceive(cola_posicion, &posicion, 0) == pdTRUE) {
                 publicar_posicion(&posicion);
             }
+            presencia_t presencia;
+            if (xQueueReceive(cola_presencia, &presencia, 0) == pdTRUE) {
+                esp_mqtt_client_publish(mqtt_client, topic_paciente,
+                                        presencia == PRES_SI ? "SI" : "NO", 0, 0, 0);
+            }
         }
         // vector_medido cada 1 s; vector_datos cada ENVIO_DATOS_S
         // (también cada 1 s mientras se calibra)
@@ -1082,8 +1122,9 @@ void app_main(void) {
     cola_riesgo = xQueueCreate(1, sizeof(alg_resultado_t));
     cola_mapa = xQueueCreate(1, sizeof(float) * NUM_SENSORES);
     cola_posicion = xQueueCreate(1, sizeof(msg_posicion_t));
+    cola_presencia = xQueueCreate(1, sizeof(presencia_t));
     if (cola_barridos == NULL || cola_cuadros == NULL || cola_riesgo == NULL ||
-        cola_mapa == NULL || cola_posicion == NULL) {
+        cola_mapa == NULL || cola_posicion == NULL || cola_presencia == NULL) {
         ESP_LOGE(TAG, "No se pudieron crear las colas entre tareas");
         return;
     }

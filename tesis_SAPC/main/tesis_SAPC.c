@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <math.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -15,22 +16,15 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "mqtt_client.h"
-#include "esp_random.h"
 #include "wifi_portal.h"
 #include "calibracion.h"
+#include "algoritmo.h"
+#include "posicion.h"
+#include "riesgo.h"
+#include "leds.h"
 
 static const char *TAG = "tesis";
 
-//====================================================================
-// MODO SIMULACIÓN
-//====================================================================
-// 1 = no se leen los sensores: se usa patron_sim + offset_sim (+ ruido)
-// 0 = lectura real del ADC (comportamiento original)
-#define SIMULAR_SENSORES   0
-
-// Amplitud del ruido simulado en cuentas ADC (±). 0 = sin ruido.
-#define RUIDO_SIM          40
- 
 //====================================================================
 // CONFIGURACIÓN MQTT
 // (la red Wi-Fi y la IP/puerto del broker ya no van acá: se cargan desde
@@ -40,10 +34,24 @@ static const char *TAG = "tesis";
 // configuración (ej. "cama01"), que tiene que ser igual al nombre de la
 // cama en el plano del software de la PC (receptor_mqtt.py):
 //     <cama>/vector_datos   ESP32 -> PC : respuesta calibrada de cada sensor, en
-//                           gramos (-1 = sin calibrar, -2 = saturado)
+//                           gramos, filtrada con un promedio móvil; cada
+//                           ENVIO_DATOS_S (-1 = sin calibrar, -2 = saturado).
+//                           Con el menú de calibración abierto: cada 1 s y
+//                           sin filtrar
 //     <cama>/vector_medido  ESP32 -> PC : lo que mide cada sensor, sin offset y
 //                           sin calibrar, en décimas de cuenta ADC
-//                           (promedio del último segundo; 99999 = saturado)
+//                           (promedio del último segundo; 99999 = saturado).
+//                           Va cada 1 s: lo usa el menú de calibración
+//     <cama>/vector_presion ESP32 -> PC : cada 10 s, salida del algoritmo de
+//                           riesgo: presión filtrada de cada sensor en mmHg,
+//                           con un decimal (-1 = sin calibrar)
+//     <cama>/vector_nivel   ESP32 -> PC : junto con el anterior, nivel de
+//                           riesgo de cada sensor, 0 a 4 (-1 = sin calibrar)
+//     <cama>/posicion       ESP32 -> PC : cada 10 s, posición del paciente:
+//                           "<informada>,<lectura>,<picos>,<ancha>,<pareja>"
+//                           informada (confirmada) y lectura (este mapa):
+//                           boca_arriba | de_lado | sin_paciente | indefinida
+//                           los otros tres: chequeos de este mapa (0 o 1)
 //     <cama>/offset         PC -> ESP32 : "true" = leer offset (tarar)
 //                           ESP32 -> PC : "false" = terminó la lectura
 //     <cama>/calibrar       PC -> ESP32 : órdenes de calibración
@@ -51,6 +59,9 @@ static const char *TAG = "tesis";
 // La ESP32 se suscribe a vector_datos, offset y calibrar al conectarse.
 #define SUFIJO_DATOS   "/vector_datos"
 #define SUFIJO_MEDIDO  "/vector_medido"
+#define SUFIJO_PRESION "/vector_presion"
+#define SUFIJO_NIVEL   "/vector_nivel"
+#define SUFIJO_POSICION "/posicion"
 #define SUFIJO_OFFSET  "/offset"
 #define SUFIJO_CAL     "/calibrar"
 #define SUFIJO_CAL_RESP "/calibracion"
@@ -59,6 +70,9 @@ static const char *TAG = "tesis";
 static char nombre_cama[33];
 static char topic_datos[LARGO_TOPICO];
 static char topic_medido[LARGO_TOPICO];
+static char topic_presion[LARGO_TOPICO];
+static char topic_nivel[LARGO_TOPICO];
+static char topic_posicion[LARGO_TOPICO];
 static char topic_offset[LARGO_TOPICO];
 static char topic_cal[LARGO_TOPICO];
 static char topic_cal_resp[LARGO_TOPICO];
@@ -77,12 +91,35 @@ static char topic_cal_resp[LARGO_TOPICO];
 #define PAYLOAD_MAX    (NUM_SENSORES * 5 + 1)
 // Lo mismo para vector_medido: hasta 6 caracteres ("-40950") + 1 coma
 #define PAYLOAD_MEDIDO_MAX  (NUM_SENSORES * 7 + 1)
+// Y para vector_presion ("353.1") y vector_nivel ("-1")
+#define PAYLOAD_PRESION_MAX (NUM_SENSORES * 6 + 1)
+#define PAYLOAD_NIVEL_MAX   (NUM_SENSORES * 3 + 1)
+
+_Static_assert(ALG_FILAS == NUM_FILAS && ALG_COLS == NUM_COLS,
+               "algoritmo.h y tesis_SAPC.c tienen distinto tamaño de matriz");
 
 // Valores especiales de los vectores que se envían
 #define TX_PESO_MAX       9999      // tope en gramos (entra en 4 dígitos)
 #define TX_SIN_CALIBRAR   (-1)
 #define TX_SATURADO       (-2)
 #define TX_MEDIDO_SATURADO  99999
+
+//====================================================================
+// TARA, FILTRO Y ENVÍO
+//====================================================================
+// Un barrido de la matriz tarda 1 ms por sensor (ver barrer_matriz)
+#define BARRIDO_MS      NUM_SENSORES
+
+// Tara: tiempo durante el que se promedian barridos para obtener el offset
+#define TARA_MS         4000
+
+// Promedio móvil a la salida de la calibración: ventana y cantidad de
+// barridos que entran en ella (~156)
+#define FILTRO_MS       5000
+#define FILTRO_VENTANA  (FILTRO_MS / BARRIDO_MS)
+
+// Cada cuánto se envía vector_datos, en segundos
+#define ENVIO_DATOS_S   5
  
 static esp_mqtt_client_handle_t mqtt_client = NULL;
 static volatile bool mqtt_connected = false;
@@ -108,28 +145,61 @@ adc_oneshot_unit_handle_t adc1_handle;
 // Flujo de datos:
 //   Task_Adquisicion --(cola_barridos)--> Task_Procesamiento
 //       --(valores_procesados)--> Task_MQTT
+//   Task_Procesamiento --(cola_cuadros)--> Task_Algoritmo
+//       --(cola_riesgo)--> Task_MQTT
+//   Task_Algoritmo --(cola_mapa)--> Task_Posicion
+//       --(cola_posicion)--> Task_MQTT
 //
 // Cola de 1 elemento: Adquisición sobrescribe siempre con el barrido más
 // reciente y Procesamiento se despierta cuando hay uno nuevo.
 static QueueHandle_t cola_barridos = NULL;
 
-// Último barrido ya procesado (offset restado y calibrado: gramos, o
+// También de 1 elemento: el último vector para el algoritmo (alg_cuadro_t,
+// promedio de BARRIDOS_POR_CUADRO barridos) y su último resultado.
+static QueueHandle_t cola_cuadros = NULL;
+static QueueHandle_t cola_riesgo = NULL;
+#define BARRIDOS_POR_CUADRO  10
+
+// También de 1 elemento: el último mapa para detectar la posición
+// (float[NUM_SENSORES], mmHg) y la posición detectada.
+static QueueHandle_t cola_mapa = NULL;
+static QueueHandle_t cola_posicion = NULL;
+
+typedef struct {
+    posicion_t informada;       // la confirmada
+    pos_lectura_t lectura;      // la del último mapa
+} msg_posicion_t;
+
+// Criticidad para la barra LED: la escribe Task_Algoritmo y la lee Task_Leds
+static volatile riesgo_nivel_t barra_nivel = RIESGO_NINGUNO;
+static volatile int barra_encendidos = 0;
+
+// Salida de Procesamiento: offset restado, calibrado y filtrado (gramos, o
 // TX_SIN_CALIBRAR / TX_SATURADO). Se escribe y se lee con el spinlock
 // tomado, para que la tarea MQTT nunca envíe una mezcla de dos barridos.
 static int16_t valores_procesados[NUM_SENSORES];
 
-// Acumulado de lo medido (sin offset, sin calibrar) desde el último envío de
-// vector_medido. También protegido por lock_valores.
+// true cuando la ventana del filtro ya se llenó (desde el arranque o desde
+// la última tara). Hasta entonces no se envía vector_datos.
+static bool filtro_listo = false;
+
+// Acumulado de lo medido (sin offset, sin calibrar, en décimas de cuenta)
+// desde el último envío de vector_medido. También protegido por lock_valores.
 static int32_t medido_suma[NUM_SENSORES];
 static bool    medido_saturado[NUM_SENSORES];
 static int     medido_barridos = 0;
 #define MEDIDO_BARRIDOS_MAX  100        // ~3 s: si no se envía, se descarta
 static portMUX_TYPE lock_valores = portMUX_INITIALIZER_UNLOCKED;
 
-// Offset por sensor (cuentas ADC, un barrido sin peso). Lo escribe
-// Adquisición al recibir la orden y lo lee Procesamiento. Arranca en 0
-// (sin offset) hasta que se lea por primera vez.
-static uint16_t offset_sensores[NUM_SENSORES];
+// Offset por sensor, en décimas de cuenta ADC (promedio de varios barridos
+// sin peso), y desvío estándar de esas mismas lecturas, en cuentas, que el
+// algoritmo usa como piso de ruido. Los escribe Adquisición al recibir la
+// orden y los leen Procesamiento y Algoritmo. Arrancan en 0 hasta la primera
+// tara. num_tara cambia con cada tara: les avisa que descarten lo que
+// acumularon con el offset anterior.
+static int32_t  offset_sensores[NUM_SENSORES];
+static float    sigma_sensores[NUM_SENSORES];
+static uint32_t num_tara = 0;
 static portMUX_TYPE lock_offset = portMUX_INITIALIZER_UNLOCKED;
 
 // La pone en true el handler MQTT al recibir "true" en topic_offset;
@@ -150,6 +220,9 @@ static volatile bool offset_leido = false;
 // Órdenes que manda la interfaz en <cama>/calibrar:
 //     "leer"                        pedir la calibración guardada
 //     "sensor,<fila>,<col>,<a>,<b>,<c>"  calibrar un sensor
+//     "modo,1"                      el menú de calibración está abierto (lo
+//                                   repite cada 10 s mientras siga abierto)
+//     "modo,0"                      se cerró
 // Respuestas en <cama>/calibracion:
 //     a "leer":   "tara,<0|1>"  (1 = la placa ya se taró)
 //                 "sensor,<fila>,<col>,<a>,<b>,<c>,<modo>" por cada calibrado
@@ -178,6 +251,17 @@ static QueueHandle_t cola_cal = NULL;
 
 #define CAL_NVS_ESPACIO  "calib"
 
+// Modo calibración: vector_datos sale cada 1 s y sin filtrar. Si la interfaz
+// se corta sin avisar ("modo,0"), se vuelve solo al modo normal.
+#define CAL_MODO_MS      30000
+static volatile bool cal_modo_activo = false;
+static volatile TickType_t cal_modo_tick = 0;   // último "modo,1"
+
+static bool cal_en_curso(void) {
+    return cal_modo_activo &&
+           xTaskGetTickCount() - cal_modo_tick < pdMS_TO_TICKS(CAL_MODO_MS);
+}
+
 //====================================================================
 // FUNCIONES MQTT
 //====================================================================
@@ -195,6 +279,16 @@ static void cal_encolar_orden(const char *data, int len) {
     }
     memcpy(texto, data, len);
     texto[len] = '\0';
+
+    if (strcmp(texto, "modo,1") == 0) {
+        cal_modo_tick = xTaskGetTickCount();
+        cal_modo_activo = true;
+        return;
+    }
+    if (strcmp(texto, "modo,0") == 0) {
+        cal_modo_activo = false;
+        return;
+    }
 
     cal_orden_t orden = {0};
     if (strcmp(texto, "leer") == 0) {
@@ -265,6 +359,9 @@ static void mqtt_app_start(void) {
     snprintf(topic_datos, sizeof(topic_datos), "%s" SUFIJO_DATOS, nombre_cama);
     snprintf(topic_offset, sizeof(topic_offset), "%s" SUFIJO_OFFSET, nombre_cama);
     snprintf(topic_medido, sizeof(topic_medido), "%s" SUFIJO_MEDIDO, nombre_cama);
+    snprintf(topic_presion, sizeof(topic_presion), "%s" SUFIJO_PRESION, nombre_cama);
+    snprintf(topic_nivel, sizeof(topic_nivel), "%s" SUFIJO_NIVEL, nombre_cama);
+    snprintf(topic_posicion, sizeof(topic_posicion), "%s" SUFIJO_POSICION, nombre_cama);
     snprintf(topic_cal, sizeof(topic_cal), "%s" SUFIJO_CAL, nombre_cama);
     snprintf(topic_cal_resp, sizeof(topic_cal_resp), "%s" SUFIJO_CAL_RESP, nombre_cama);
     ESP_LOGI(TAG, "Cama: \"%s\"  Tópicos: '%s' y '%s'", nombre_cama, topic_datos, topic_offset);
@@ -302,61 +399,6 @@ static void configure_mux_gpios(void) {
     ESP_ERROR_CHECK(adc_oneshot_config_channel(adc1_handle, ADC_CHANNEL, &config));
 }
  
-#if SIMULAR_SENSORES
-//--------------------------------------------------------------------
-// Patrón simulado (cuentas ADC 0-4095). Reproduce el mapa dibujado:
-//   - C0 y C7 sin presión (0)
-//   - anillo exterior (C1-C6, F0-F3) presión baja  -> ~0.5 V (azul)
-//   - centro (C2-C5, F1-F2) presión alta           -> ~2.5 V (amarillo)
-// Conversión usada: V = cuentas * 3.3 / 4095  ->  0.5 V ≈ 620, 2.5 V ≈ 3100
-// Editá esta tabla para probar otras formas de apoyo.
-//--------------------------------------------------------------------
-#define SIM_BAJO   620
-#define SIM_ALTO   3100
-
-static const uint16_t patron_sim[NUM_FILAS][NUM_COLS] = {
-    /*        C0  C1        C2        C3        C4        C5        C6        C7 */
-    /* F0 */ { 0, SIM_BAJO, SIM_BAJO, SIM_BAJO, SIM_BAJO, SIM_BAJO, SIM_BAJO, 0 },
-    /* F1 */ { 0, SIM_BAJO, SIM_ALTO, SIM_ALTO, SIM_ALTO, SIM_ALTO, SIM_BAJO, 0 },
-    /* F2 */ { 0, SIM_BAJO, SIM_ALTO, SIM_ALTO, SIM_ALTO, SIM_ALTO, SIM_BAJO, 0 },
-    /* F3 */ { 0, SIM_BAJO, SIM_BAJO, SIM_BAJO, SIM_BAJO, SIM_BAJO, SIM_BAJO, 0 },
-};
-
-//--------------------------------------------------------------------
-// Offset simulado (cuentas ADC): lo que mide cada sensor SIN peso.
-// Se suma a patron_sim. Valores distintos por celda para que se note
-// la resta en Procesamiento. Editá esta tabla para probar otros casos.
-//--------------------------------------------------------------------
-static const uint16_t offset_sim[NUM_FILAS][NUM_COLS] = {
-    /*        C0   C1   C2   C3   C4   C5   C6   C7 */
-    /* F0 */ { 120, 180, 150, 210, 130, 170, 140, 190 },
-    /* F1 */ { 160, 110, 200, 140, 220, 120, 180, 150 },
-    /* F2 */ { 140, 190, 130, 170, 150, 210, 110, 160 },
-    /* F3 */ { 200, 150, 170, 120, 180, 140, 190, 130 },
-};
-
-// true mientras se lee el offset: el sensor simulado devuelve solo
-// offset_sim (equivale a la cama sin peso). Solo la usa Task_Adquisicion.
-static bool sim_sin_peso = false;
-
-// Devuelve el valor simulado de una celda: patron_sim + offset_sim
-// (+ ruido aleatorio ±RUIDO_SIM). Con sim_sin_peso se quita patron_sim.
-static int leer_sensor_simulado(uint8_t fila, uint8_t col) {
-    int base = offset_sim[fila][col];
-    if (!sim_sin_peso) {
-        base += patron_sim[fila][col];
-    }
-    if (RUIDO_SIM == 0) {
-        return base;
-    }
-    int ruido = (int)(esp_random() % (2 * RUIDO_SIM + 1)) - RUIDO_SIM;
-    ruido = 0;
-    int valor = base + ruido;
-    if (valor < 0)    valor = 0;
-    if (valor > 4095) valor = 4095;
-    return valor;
-}
-#endif
 
 static void set_mux_channel(int mux_id, uint8_t channel) {
     const gpio_num_t *pins = (mux_id == 1) ? MUXFIL_PINS : MUXCOL_PINS;
@@ -385,48 +427,60 @@ static void barrer_matriz(uint16_t barrido[NUM_SENSORES]) {
             // Pausa de 1 ms para estabilización antes de medir (32 sensores x 1 ms = 32 ms por matriz)
             vTaskDelay(pdMS_TO_TICKS(1));
 
-#if SIMULAR_SENSORES
-            // Valor simulado (no hace falta tener la manta conectada)
-            adc_raw = leer_sensor_simulado(ch_fila, ch_col);
-#else
             // Lectura directa sin promedio
             ESP_ERROR_CHECK(adc_oneshot_read(adc1_handle, ADC_CHANNEL, &adc_raw));
-#endif
             barrido[indice_lineal] = (uint16_t)adc_raw;
             indice_lineal++;
         }
     }
 }
 
-// Lectura del offset: un solo barrido de la cama sin peso, guardado en
-// offset_sensores. En simulación se quita patron_sim durante el barrido,
-// así solo se mide offset_sim. Al terminar publica "false" en
-// topic_offset para avisarle a la interfaz.
+// Lectura del offset: promedio y desvío estándar de todos los barridos de la
+// cama sin peso que entran en TARA_MS, guardados en offset_sensores y
+// sigma_sensores. Al terminar publica "false" en topic_offset para avisarle
+// a la interfaz.
 static void leer_offset(void) {
-    uint16_t offset[NUM_SENSORES];
+    uint16_t barrido[NUM_SENSORES];
+    uint32_t suma[NUM_SENSORES] = {0};
+    uint64_t suma_cuad[NUM_SENSORES] = {0};
+    int32_t offset[NUM_SENSORES];       // décimas de cuenta
+    float sigma[NUM_SENSORES];          // cuentas
+    uint32_t barridos = 0;
 
-    ESP_LOGI(TAG, "Leyendo offset...");
-#if SIMULAR_SENSORES
-    sim_sin_peso = true;
-#endif
-    barrer_matriz(offset);
-#if SIMULAR_SENSORES
-    sim_sin_peso = false;
-#endif
+    ESP_LOGI(TAG, "Leyendo offset (%d ms)...", TARA_MS);
+    TickType_t inicio = xTaskGetTickCount();
+    do {
+        barrer_matriz(barrido);
+        for (int i = 0; i < NUM_SENSORES; i++) {
+            suma[i] += barrido[i];
+            suma_cuad[i] += (uint32_t)barrido[i] * barrido[i];
+        }
+        barridos++;
+    } while (xTaskGetTickCount() - inicio < pdMS_TO_TICKS(TARA_MS));
+    for (int i = 0; i < NUM_SENSORES; i++) {
+        double media = (double)suma[i] / barridos;
+        double var = (double)suma_cuad[i] / barridos - media * media;
+        offset[i] = (int32_t)(media * 10.0 + 0.5);
+        sigma[i] = (var > 0.0) ? (float)sqrt(var) : 0.0f;
+    }
 
     portENTER_CRITICAL(&lock_offset);
     memcpy(offset_sensores, offset, sizeof(offset_sensores));
+    memcpy(sigma_sensores, sigma, sizeof(sigma_sensores));
+    num_tara++;
     portEXIT_CRITICAL(&lock_offset);
 
     offset_leido = true;
 
-    ESP_LOGI(TAG, "Offset leído:");
+    ESP_LOGI(TAG, "Offset leído en cuentas (promedio de %d barridos):", (int)barridos);
     for (int f = 0; f < NUM_FILAS; f++) {
-        ESP_LOGI(TAG, "  F%d: %4u %4u %4u %4u %4u %4u %4u %4u", f,
-                 offset[f * NUM_COLS + 0], offset[f * NUM_COLS + 1],
-                 offset[f * NUM_COLS + 2], offset[f * NUM_COLS + 3],
-                 offset[f * NUM_COLS + 4], offset[f * NUM_COLS + 5],
-                 offset[f * NUM_COLS + 6], offset[f * NUM_COLS + 7]);
+        char linea[NUM_COLS * 8 + 1];
+        int n = 0;
+        for (int c = 0; c < NUM_COLS && n < (int)sizeof(linea); c++) {
+            n += snprintf(linea + n, sizeof(linea) - n, " %6.1f",
+                          offset[f * NUM_COLS + c] / 10.0);
+        }
+        ESP_LOGI(TAG, "  F%d:%s", f, linea);
     }
 
     solicitud_offset = false;
@@ -437,9 +491,6 @@ static void leer_offset(void) {
 
 void Task_Adquisicion(void *pvParameters) {
     ESP_LOGI(TAG, "Tarea de Adquisición iniciada.");
-#if SIMULAR_SENSORES
-    ESP_LOGW(TAG, "MODO SIMULACIÓN ACTIVO: no se lee el ADC");
-#endif
     uint16_t barrido[NUM_SENSORES];   // barrido en curso (local)
 
     while (1) {
@@ -464,8 +515,8 @@ static void cal_clave(int s, char clave[16]) {
 
 static void cal_cargar(void) {
     int calibrados = 0;
-    nvs_handle_t h;
     memset(matriz_cal, 0, sizeof(matriz_cal));      // modo = CAL_INVALIDO
+    nvs_handle_t h;
     if (nvs_open(CAL_NVS_ESPACIO, NVS_READONLY, &h) == ESP_OK) {
         for (int s = 0; s < NUM_SENSORES; s++) {
             char clave[16];
@@ -497,6 +548,52 @@ static esp_err_t cal_guardar(int s, const cal_sensor_t *cal) {
     }
     nvs_close(h);
     return err;
+}
+
+//--------------------------------------------------------------------
+// Filtro: promedio móvil de los últimos FILTRO_VENTANA pesos de cada sensor.
+// Solo lo usa Task_Procesamiento (no necesita lock).
+//--------------------------------------------------------------------
+static int16_t filtro_muestras[FILTRO_VENTANA][NUM_SENSORES];
+static int     filtro_pos = 0;                  // fila que toca pisar
+static int32_t filtro_suma[NUM_SENSORES];       // suma de las no saturadas
+static int     filtro_n[NUM_SENSORES];          // muestras en la ventana
+static int     filtro_saturadas[NUM_SENSORES];  // cuántas de ellas saturaron
+
+static void filtro_reiniciar(int s) {
+    filtro_suma[s] = 0;
+    filtro_n[s] = 0;
+    filtro_saturadas[s] = 0;
+}
+
+// Agrega un valor (gramos o código TX_*) y devuelve el promedio del sensor s.
+// Si al menos la mitad de la ventana está saturada devuelve TX_SATURADO; si
+// son menos, se promedian las demás. El que llama avanza filtro_pos.
+static int16_t filtrar(int s, int16_t valor) {
+    if (valor == TX_SIN_CALIBRAR) {
+        filtro_reiniciar(s);
+        return valor;
+    }
+    int16_t *celda = &filtro_muestras[filtro_pos][s];
+    if (filtro_n[s] < FILTRO_VENTANA) {
+        filtro_n[s]++;
+    } else if (*celda == TX_SATURADO) {         // sale la muestra más vieja
+        filtro_saturadas[s]--;
+    } else {
+        filtro_suma[s] -= *celda;
+    }
+    *celda = valor;
+    if (valor == TX_SATURADO) {
+        filtro_saturadas[s]++;
+    } else {
+        filtro_suma[s] += valor;
+    }
+
+    if (2 * filtro_saturadas[s] >= filtro_n[s]) {
+        return TX_SATURADO;
+    }
+    int validas = filtro_n[s] - filtro_saturadas[s];
+    return (int16_t)((filtro_suma[s] + validas / 2) / validas);
 }
 
 static void cal_responder(const char *texto) {
@@ -551,15 +648,24 @@ static void cal_atender_orden(const cal_orden_t *o) {
         return;
     }
     matriz_cal[s].cal = nueva;
+    filtro_reiniciar(s);        // no mezclar con pesos de la calibración anterior
     cal_responder_sensor(s);
 }
 
 void Task_Procesamiento(void *pvParameters) {
     ESP_LOGI(TAG, "Tarea de Procesamiento iniciada.");
     uint16_t barrido[NUM_SENSORES];
-    uint16_t offset[NUM_SENSORES];
+    int32_t offset[NUM_SENSORES];       // décimas de cuenta
     int16_t procesado[NUM_SENSORES];
     cal_orden_t orden;
+    uint32_t tara, tara_vista = 0;
+    int barridos_filtrados = 0;         // desde el arranque o la última tara
+
+    // Acumulado para el próximo vector del algoritmo
+    static alg_cuadro_t cuadro;                 // static: no entra en la pila
+    float suma_x[NUM_SENSORES] = {0};
+    uint8_t n_saturado[NUM_SENSORES] = {0};
+    int n_barridos = 0;
 
     while (1) {
         // Espera el próximo barrido de Adquisición
@@ -569,18 +675,34 @@ void Task_Procesamiento(void *pvParameters) {
 
         portENTER_CRITICAL(&lock_offset);
         memcpy(offset, offset_sensores, sizeof(offset));
+        tara = num_tara;
         portEXIT_CRITICAL(&lock_offset);
+
+        bool tara_nueva = (tara != tara_vista);
+        if (tara_nueva) {
+            tara_vista = tara;
+            barridos_filtrados = 0;
+            for (int i = 0; i < NUM_SENSORES; i++) {
+                filtro_reiniciar(i);
+            }
+            memset(suma_x, 0, sizeof(suma_x));
+            memset(n_saturado, 0, sizeof(n_saturado));
+            n_barridos = 0;
+        }
 
         while (xQueueReceive(cola_cal, &orden, 0) == pdTRUE) {
             cal_atender_orden(&orden);
         }
 
+        bool calibrando = cal_en_curso();
         for (int i = 0; i < NUM_SENSORES; i++) {
             // 1) Restar el offset. La saturación se mira en la lectura cruda:
             //    después de la resta ya no se llega al máximo del ADC.
             bool saturado = barrido[i] >= CAL_ADC_MAX;
             matriz_cal[i].x = saturado ? CAL_ADC_MAX
-                                       : (double)barrido[i] - (double)offset[i];
+                                       : (double)barrido[i] - offset[i] / 10.0;
+            suma_x[i] += (float)matriz_cal[i].x;
+            n_saturado[i] += saturado;
 
             // 2) Transformar con los tres valores del sensor -> gramos
             peso_estado_t estado;
@@ -592,42 +714,208 @@ void Task_Procesamiento(void *pvParameters) {
             } else {
                 procesado[i] = (m > TX_PESO_MAX) ? TX_PESO_MAX : (int16_t)(m + 0.5);
             }
+
+            // 3) Promedio móvil de los pesos sucesivos. Calibrando se
+            //    sigue llenando la ventana, pero se entrega sin filtrar.
+            int16_t filtrado = filtrar(i, procesado[i]);
+            if (!calibrando) {
+                procesado[i] = filtrado;
+            }
+        }
+        filtro_pos = (filtro_pos + 1) % FILTRO_VENTANA;
+        if (barridos_filtrados < FILTRO_VENTANA) {
+            barridos_filtrados++;
         }
 
         // Dejar el resultado para Task_MQTT
         portENTER_CRITICAL(&lock_valores);
         memcpy(valores_procesados, procesado, sizeof(valores_procesados));
-        if (medido_barridos >= MEDIDO_BARRIDOS_MAX) {   // sin conexión nadie lo consume
+        filtro_listo = (barridos_filtrados >= FILTRO_VENTANA);
+        // Sin conexión nadie lo consume; con tara nueva lo acumulado no sirve
+        if (tara_nueva || medido_barridos >= MEDIDO_BARRIDOS_MAX) {
             memset(medido_suma, 0, sizeof(medido_suma));
             memset(medido_saturado, 0, sizeof(medido_saturado));
             medido_barridos = 0;
         }
         for (int i = 0; i < NUM_SENSORES; i++) {
-            medido_suma[i] += (int32_t)barrido[i] - (int32_t)offset[i];
+            medido_suma[i] += (int32_t)barrido[i] * 10 - offset[i];
             medido_saturado[i] |= barrido[i] >= 4095;
         }
         medido_barridos++;
         portEXIT_CRITICAL(&lock_valores);
+
+        // Vector promediado para Task_Algoritmo
+        if (++n_barridos >= BARRIDOS_POR_CUADRO) {
+            for (int i = 0; i < NUM_SENSORES; i++) {
+                peso_estado_t estado;
+                cuadro.x[i] = suma_x[i] / n_barridos;
+                double m = peso(&matriz_cal[i].cal, cuadro.x[i], &estado);
+                if (estado != PESO_SIN_CALIBRAR &&
+                    (estado == PESO_SATURADO || 2 * n_saturado[i] >= n_barridos ||
+                     m > ALG_PESO_MAX_G)) {
+                    m = ALG_PESO_MAX_G;         // presión muy alta: no se puede perder
+                }
+                cuadro.gramos[i] = (float)m;    // NAN si está sin calibrar
+            }
+            xQueueOverwrite(cola_cuadros, &cuadro);
+            memset(suma_x, 0, sizeof(suma_x));
+            memset(n_saturado, 0, sizeof(n_saturado));
+            n_barridos = 0;
+        }
     }
 }
  
+#define RIESGO_DT_MAX_S  25.0f      // T_SIN_ALGORITMO de receptor_mqtt.py
+
+// Algoritmo de detección de riesgo, etapas E1 a E5 (la matemática está en
+// algoritmo.c). Junta los vectores de Procesamiento durante 10 s, calcula la
+// presión y el nivel de cada sensor y los deja para Task_MQTT.
+void Task_Algoritmo(void *pvParameters) {
+    ESP_LOGI(TAG, "Tarea de Algoritmo iniciada.");
+    static alg_cuadro_t cuadros[ALG_MAX_CUADROS];       // 10 kB: no entran en la pila
+    static alg_resultado_t resultado;
+    static riesgo_t riesgo;
+    TickType_t tick_riesgo = 0;         // resultado anterior (0 = todavía ninguno)
+    float sigma[NUM_SENSORES];
+    const TickType_t ventana = pdMS_TO_TICKS(ALG_VENTANA_MS);
+
+    while (1) {
+        TickType_t inicio = xTaskGetTickCount();
+        portENTER_CRITICAL(&lock_offset);
+        uint32_t tara = num_tara;
+        portEXIT_CRITICAL(&lock_offset);
+        int n = 0;
+        while (n < ALG_MAX_CUADROS) {
+            TickType_t pasado = xTaskGetTickCount() - inicio;
+            if (pasado >= ventana) {
+                break;
+            }
+            if (xQueueReceive(cola_cuadros, &cuadros[n], ventana - pasado) != pdTRUE) {
+                break;
+            }
+            n++;
+            vTaskDelay(pdMS_TO_TICKS(ALG_PASO_MS));
+        }
+        if (n == 0) {
+            ESP_LOGW(TAG, "Algoritmo: no llegaron datos en la ventana");
+            continue;
+        }
+
+        portENTER_CRITICAL(&lock_offset);
+        memcpy(sigma, sigma_sensores, sizeof(sigma));
+        bool hubo_tara = (tara != num_tara);
+        portEXIT_CRITICAL(&lock_offset);
+        if (hubo_tara) {        // la ventana mezcla dos offsets distintos
+            continue;
+        }
+
+        algoritmo_ventana(cuadros, n, sigma, &resultado);
+        xQueueOverwrite(cola_riesgo, &resultado);
+        xQueueOverwrite(cola_mapa, resultado.mapa);
+
+        // Tiempo bajo presión, para la barra LED. Si faltaron resultados, del
+        // corte solo se cuentan RIESGO_DT_MAX_S segundos (igual que la PC).
+        TickType_t ahora = xTaskGetTickCount();
+        float dt = (tick_riesgo == 0) ? 0.0f : (ahora - tick_riesgo) / (float)configTICK_RATE_HZ;
+        tick_riesgo = ahora;
+        if (!cal_en_curso()) {      // calibrando se miden las pesas, no al paciente
+            riesgo_actualizar(&riesgo, resultado.presion, fminf(dt, RIESGO_DT_MAX_S));
+            barra_encendidos = riesgo_leds(&riesgo, LED_BARRA_N);
+            barra_nivel = riesgo.nivel;
+        }
+
+        int en_riesgo = 0;
+        for (int i = 0; i < NUM_SENSORES; i++) {
+            en_riesgo += resultado.nivel[i] >= 2;
+            if (resultado.piso_alto[i]) {
+                ESP_LOGW(TAG, "Sensor (%d,%d): el piso de ruido supera los 15 mmHg, revisarlo",
+                         i / NUM_COLS, i % NUM_COLS);
+            }
+        }
+        ESP_LOGI(TAG, "Algoritmo: %d vectores, %d sensores sobre el cierre capilar", n, en_riesgo);
+    }
+}
+
+static const char *nombre_posicion(posicion_t p) {
+    switch (p) {
+        case POS_SIN_PACIENTE: return "sin_paciente";
+        case POS_BOCA_ARRIBA:  return "boca_arriba";
+        case POS_DE_LADO:      return "de_lado";
+        default:               return "indefinida";
+    }
+}
+
+// Detección de posición (la matemática está en posicion.c): con cada mapa que
+// deja Task_Algoritmo (uno cada 10 s) decide si el paciente está boca arriba
+// o de lado, y deja el resultado para Task_MQTT.
+void Task_Posicion(void *pvParameters) {
+    ESP_LOGI(TAG, "Tarea de Posición iniciada.");
+    float mapa[NUM_SENSORES];
+    pos_estado_t estado = {0};
+
+    while (1) {
+        if (xQueueReceive(cola_mapa, mapa, portMAX_DELAY) != pdTRUE) {
+            continue;
+        }
+        msg_posicion_t msg;
+        msg.lectura = posicion_detectar(mapa);
+        msg.informada = posicion_confirmar(&estado, msg.lectura.posicion);
+        xQueueOverwrite(cola_posicion, &msg);
+        ESP_LOGI(TAG, "Posición: %s (lectura: %s; picos %d, ancha %d, pareja %d)",
+                 nombre_posicion(msg.informada), nombre_posicion(msg.lectura.posicion),
+                 msg.lectura.dos_picos, msg.lectura.mas_ancha, msg.lectura.pareja);
+    }
+}
+
+static void publicar_posicion(const msg_posicion_t *m) {
+    char texto[48];
+    int n = snprintf(texto, sizeof(texto), "%s,%s,%d,%d,%d", nombre_posicion(m->informada),
+                     nombre_posicion(m->lectura.posicion), m->lectura.dos_picos,
+                     m->lectura.mas_ancha, m->lectura.pareja);
+    esp_mqtt_client_publish(mqtt_client, topic_posicion, texto, n, 0, 0);
+}
+
+// Publica el último resultado del algoritmo: presiones y niveles
+static void publicar_riesgo(const alg_resultado_t *r) {
+    char presion[PAYLOAD_PRESION_MAX];
+    char nivel[PAYLOAD_NIVEL_MAX];
+    int np = 0, nn = 0;
+    for (int i = 0; i < NUM_SENSORES; i++) {
+        const char *coma = (i == 0) ? "" : ",";
+        if (r->nivel[i] == ALG_SIN_CALIBRAR) {
+            np += snprintf(presion + np, sizeof(presion) - np, "%s-1", coma);
+        } else {
+            int dec = (int)(r->presion[i] * 10.0f + 0.5f);      // décimas de mmHg
+            np += snprintf(presion + np, sizeof(presion) - np, "%s%d.%d", coma, dec / 10, dec % 10);
+        }
+        nn += snprintf(nivel + nn, sizeof(nivel) - nn, "%s%d", coma, r->nivel[i]);
+    }
+    esp_mqtt_client_publish(mqtt_client, topic_presion, presion, np, 0, 0);
+    esp_mqtt_client_publish(mqtt_client, topic_nivel, nivel, nn, 0, 0);
+    ESP_LOGI(TAG, "TX MQTT niveles: [%s]", nivel);
+}
+
 void Task_MQTT(void *pvParameters) {
+    static alg_resultado_t riesgo;
     char payload_buffer[PAYLOAD_MAX];
     char payload_medido[PAYLOAD_MEDIDO_MAX];
     int16_t copia[NUM_SENSORES];
     int32_t suma[NUM_SENSORES];
     bool saturado[NUM_SENSORES];
     int barridos;
+    bool listo;
+    int segundos = ENVIO_DATOS_S;       // desde el último envío de vector_datos
  
     while (1) {
         if (mqtt_connected) {
-            // Copia del último barrido procesado (calibrado), y de lo medido
+            // Copia de la salida del filtro (calibrada), y de lo medido
             // desde el envío anterior (se vuelve a acumular desde cero)
             portENTER_CRITICAL(&lock_valores);
             memcpy(copia, valores_procesados, sizeof(copia));
             memcpy(suma, medido_suma, sizeof(suma));
             memcpy(saturado, medido_saturado, sizeof(saturado));
             barridos = medido_barridos;
+            listo = filtro_listo;
             memset(medido_suma, 0, sizeof(medido_suma));
             memset(medido_saturado, 0, sizeof(medido_saturado));
             medido_barridos = 0;
@@ -637,38 +925,108 @@ void Task_MQTT(void *pvParameters) {
                 continue;
             }
  
-            // Arma "v0,v1,...,v31" con un bucle: sirve para cualquier tamaño de matriz
-            int n = 0;
-            for (int i = 0; i < NUM_SENSORES && n < (int)sizeof(payload_buffer); i++) {
-                n += snprintf(payload_buffer + n, sizeof(payload_buffer) - n,
-                              (i == 0) ? "%d" : ",%d", (int)copia[i]);
-            }
+            int n;
+            if (cal_en_curso() || (listo && segundos >= ENVIO_DATOS_S)) {
+                segundos = 0;
+                // Arma "v0,v1,...,v31" con un bucle: sirve para cualquier tamaño de matriz
+                n = 0;
+                for (int i = 0; i < NUM_SENSORES && n < (int)sizeof(payload_buffer); i++) {
+                    n += snprintf(payload_buffer + n, sizeof(payload_buffer) - n,
+                                  (i == 0) ? "%d" : ",%d", (int)copia[i]);
+                }
  
-            if (n >= (int)sizeof(payload_buffer)) {
-                ESP_LOGE(TAG, "payload_buffer chico: el mensaje se truncaría, no se envía");
-            } else {
-                esp_mqtt_client_publish(mqtt_client, topic_datos, payload_buffer, n, 0, 0);
-                ESP_LOGI(TAG, "TX MQTT (%d bytes): [%s]", n, payload_buffer);
+                if (n >= (int)sizeof(payload_buffer)) {
+                    ESP_LOGE(TAG, "payload_buffer chico: el mensaje se truncaría, no se envía");
+                } else {
+                    esp_mqtt_client_publish(mqtt_client, topic_datos, payload_buffer, n, 0, 0);
+                    ESP_LOGI(TAG, "TX MQTT (%d bytes): [%s]", n, payload_buffer);
+                }
             }
 
             // Lo mismo con el promedio de lo medido, en décimas de cuenta
             n = 0;
             for (int i = 0; i < NUM_SENSORES && n < (int)sizeof(payload_medido); i++) {
-                int valor = saturado[i] ? TX_MEDIDO_SATURADO : (int)(suma[i] * 10 / barridos);
+                int valor = saturado[i] ? TX_MEDIDO_SATURADO : (int)(suma[i] / barridos);
                 n += snprintf(payload_medido + n, sizeof(payload_medido) - n,
                               (i == 0) ? "%d" : ",%d", valor);
             }
             if (n < (int)sizeof(payload_medido)) {
                 esp_mqtt_client_publish(mqtt_client, topic_medido, payload_medido, n, 0, 0);
             }
+
+            // Y el resultado del algoritmo, cuando hay uno nuevo (cada 10 s)
+            if (xQueueReceive(cola_riesgo, &riesgo, 0) == pdTRUE) {
+                publicar_riesgo(&riesgo);
+            }
+            msg_posicion_t posicion;
+            if (xQueueReceive(cola_posicion, &posicion, 0) == pdTRUE) {
+                publicar_posicion(&posicion);
+            }
         }
-        // Envío cada 1 segundo (1000 ms)
-        vTaskDelay(pdMS_TO_TICKS(1000)); //CAMBIAR POR 10000 para 10 seg.
-        //vTaskDelay(pdMS_TO_TICKS(3000)); //CADA 32 SEG, CAMBIAR DEPSUES
+        // vector_medido cada 1 s; vector_datos cada ENVIO_DATOS_S
+        // (también cada 1 s mientras se calibra)
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        segundos++;
     }
 }
  
+// LEDs del módulo. Corre desde el arranque, también durante el portal de
+// configuración, y no depende de que haya conexión.
+//   LED RGB: rojo = encendido, azul intermitente = conectando (Wi-Fi, portal o
+//            broker), verde = conectado
+//   Barra:   se llena con el tiempo bajo presión del sensor más comprometido.
+//            Verde = normal, amarilla = alerta, toda roja intermitente = hay
+//            que cambiar de posición al paciente, apagada = sin presión.
+//            Al encender, toda blanca unos segundos (prueba)
+#define LEDS_PASO_MS       500      // medio período del parpadeo
+#define LEDS_ENCENDIDO_MS  3000     // al encender: LED en rojo y prueba de la barra
+
+static void Task_Leds(void *pvParameters) {
+    bool prendido = false;
+    while (1) {
+        prendido = !prendido;
+
+        // mqtt_connected va primero: antes de conectar no se puede consultar el Wi-Fi
+        bool conectado = mqtt_connected && wifi_portal_conectado();
+        if (xTaskGetTickCount() < pdMS_TO_TICKS(LEDS_ENCENDIDO_MS)) {
+            leds_rgb(true, false, false);
+        } else if (conectado) {
+            leds_rgb(false, true, false);
+        } else {
+            leds_rgb(false, false, prendido);
+        }
+
+        // Prueba al encender: toda la barra en blanco. Si no se ve, revisar el cableado
+        if (xTaskGetTickCount() < pdMS_TO_TICKS(LEDS_ENCENDIDO_MS)) {
+            leds_barra(LED_BARRA_N, 255, 255, 255);
+            vTaskDelay(pdMS_TO_TICKS(LEDS_PASO_MS));
+            continue;
+        }
+
+        switch (barra_nivel) {
+            case RIESGO_NORMAL:
+                leds_barra(barra_encendidos, 0, 255, 0);
+                break;
+            case RIESGO_ALERTA:
+                leds_barra(barra_encendidos, 255, 160, 0);
+                break;
+            case RIESGO_CRITICO:
+                leds_barra(prendido ? LED_BARRA_N : 0, 255, 0, 0);
+                break;
+            default:
+                leds_barra(0, 0, 0, 0);
+                break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(LEDS_PASO_MS));
+    }
+}
+
 void app_main(void) {
+    // Lo primero: LED rojo = encendido
+    leds_iniciar();
+    leds_rgb(true, false, false);
+    xTaskCreate(Task_Leds, "Task_Leds", 3072, NULL, 3, NULL);
+
     // Inicializar NVS para Wi-Fi
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -682,6 +1040,24 @@ void app_main(void) {
         ESP_LOGE(TAG, "Pruebas de calibración: %d FALLAS", fallas);
     } else {
         ESP_LOGI(TAG, "Pruebas de calibración: OK");
+    }
+    fallas = algoritmo_probar();
+    if (fallas > 0) {
+        ESP_LOGE(TAG, "Pruebas del algoritmo: %d FALLAS", fallas);
+    } else {
+        ESP_LOGI(TAG, "Pruebas del algoritmo: OK");
+    }
+    fallas = posicion_probar();
+    if (fallas > 0) {
+        ESP_LOGE(TAG, "Pruebas de posición: %d FALLAS", fallas);
+    } else {
+        ESP_LOGI(TAG, "Pruebas de posición: OK");
+    }
+    fallas = riesgo_probar();
+    if (fallas > 0) {
+        ESP_LOGE(TAG, "Pruebas de riesgo: %d FALLAS", fallas);
+    } else {
+        ESP_LOGI(TAG, "Pruebas de riesgo: OK");
     }
     cal_cargar();
 
@@ -702,12 +1078,19 @@ void app_main(void) {
     mqtt_app_start();
  
     cola_barridos = xQueueCreate(1, sizeof(uint16_t) * NUM_SENSORES);
-    if (cola_barridos == NULL) {
-        ESP_LOGE(TAG, "No se pudo crear la cola de barridos");
+    cola_cuadros = xQueueCreate(1, sizeof(alg_cuadro_t));
+    cola_riesgo = xQueueCreate(1, sizeof(alg_resultado_t));
+    cola_mapa = xQueueCreate(1, sizeof(float) * NUM_SENSORES);
+    cola_posicion = xQueueCreate(1, sizeof(msg_posicion_t));
+    if (cola_barridos == NULL || cola_cuadros == NULL || cola_riesgo == NULL ||
+        cola_mapa == NULL || cola_posicion == NULL) {
+        ESP_LOGE(TAG, "No se pudieron crear las colas entre tareas");
         return;
     }
 
     xTaskCreate(Task_Adquisicion, "Task_Adq", 4096, NULL, 5, NULL);
     xTaskCreate(Task_Procesamiento, "Task_Proc", 6144, NULL, 5, NULL);
-    xTaskCreate(Task_MQTT, "Task_MQTT", 4096, NULL, 4, NULL);
+    xTaskCreate(Task_Algoritmo, "Task_Alg", 4096, NULL, 4, NULL);
+    xTaskCreate(Task_Posicion, "Task_Pos", 4096, NULL, 4, NULL);
+    xTaskCreate(Task_MQTT, "Task_MQTT", 5120, NULL, 4, NULL);
 }
